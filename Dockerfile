@@ -8,7 +8,7 @@ COPY AMMS.API/*.csproj ./AMMS.API/
 COPY AMMS.Application/*.csproj ./AMMS.Application/
 COPY AMMS.Infrastructure/*.csproj ./AMMS.Infrastructure/
 COPY AMMS.Shared/*.csproj ./AMMS.Shared/
-
+COPY AMMS.Tests/*.csproj ./AMMS.Tests/
 RUN dotnet restore
 
 COPY . .
