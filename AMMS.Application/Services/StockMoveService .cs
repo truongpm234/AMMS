@@ -23,13 +23,20 @@ namespace AMMS.Application.Services
         public async Task<PagedResultLite<StockMoveDto>> GetPagedAsync(
             int page,
             int pageSize,
+            int? materialId = null,
+            string? type = null,
+            DateTime? fromDate = null,
+            DateTime? toDate = null,
+            int? userId = null,
+            string? keyword = null,
             CancellationToken ct = default)
         {
             if (page <= 0) page = 1;
             if (pageSize <= 0) pageSize = 10;
             if (pageSize > 200) pageSize = 200;
 
-            var raw = await _repo.GetPagedAsync(page, pageSize, ct);
+            var raw = await _repo.GetPagedAsync(
+                page, pageSize, materialId, type, fromDate, toDate, userId, keyword, ct);
 
             var data = raw.Data.Select(x => new StockMoveDto
             {
@@ -50,8 +57,33 @@ namespace AMMS.Application.Services
                 Page = raw.Page,
                 PageSize = raw.PageSize,
                 HasNext = raw.HasNext,
-                Data = data
+                Data = data,
+                // Giữ nguyên total/totalPages do repository tính.
+                Total = raw.Total,
+                TotalPages = raw.TotalPages
             };
+        }
+
+        /// <summary>Tổng hợp nhập/xuất/tồn theo vật tư trong khoảng ngày.</summary>
+        public async Task<List<StockMoveSummaryDto>> GetSummaryAsync(
+            DateTime? fromDate,
+            DateTime? toDate,
+            CancellationToken ct = default)
+        {
+            var rows = await _repo.GetSummaryAsync(fromDate, toDate, ct);
+
+            return rows.Select(x => new StockMoveSummaryDto
+            {
+                material_id = x.material_id,
+                material_code = x.material_code,
+                material_name = x.material_name,
+                unit = x.unit,
+                total_in = x.total_in,
+                total_out = x.total_out,
+                total_return = x.total_return,
+                net_change = x.total_in + x.total_return - x.total_out,
+                move_count = x.move_count
+            }).ToList();
         }
 
         private static string BuildNoteVn(stock_move x)

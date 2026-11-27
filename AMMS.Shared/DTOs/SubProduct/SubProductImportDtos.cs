@@ -92,23 +92,4 @@ namespace AMMS.Shared.DTOs.SubProduct
 
         public string? message { get; set; }
     }
-
-    public class ImportPendingSubProductRowDto
-    {
-        public int pending_sub_product_id { get; set; }
-
-        public int? merged_into_sub_product_id { get; set; }
-
-        public string action { get; set; } = "";
-
-        public int quantity { get; set; }
-
-        public int product_type_id { get; set; }
-
-        public int? width { get; set; }
-
-        public int? length { get; set; }
-
-        public string? product_process { get; set; }
-    }
 }

@@ -15,6 +15,10 @@ namespace AMMS.Infrastructure.Interfaces
         Task MarkProcessStatusFinishedByOrderAsync(int orderId, int? quoteId, CancellationToken ct = default);
         Task<int> SaveChangesAsync();
         Task<int> CountAsync();
+
+        /// <summary>Tổng số request (có áp scope consultant) cho Requests/paged.</summary>
+        Task<int> CountPagedAsync(int? consultantUserId = null);
+
         Task<List<RequestPagedDto>> GetPagedAsync(int skip, int takePlusOne, int? consultantUserId = null);
         Task<RequestPagedDto?> GetByOrderIdAsync(int orderId);
         Task<RequestWithCostDto?> GetByIdWithCostAsync(int id, int? consultantUserId = null);
@@ -47,5 +51,6 @@ namespace AMMS.Infrastructure.Interfaces
         Task<DateTime?> RecalculateAndPersistAsync(int orderRequestId, CancellationToken ct = default);
         Task MarkProcessStatusImportingByOrderAsync(int orderId, int? quoteId, CancellationToken ct = default);
         Task<decimal> GetVatPercentAsync(CancellationToken ct = default);
+        Task<T> ExecuteInTransactionAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken ct = default);
     }
 }

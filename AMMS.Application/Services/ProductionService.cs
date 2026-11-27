@@ -1,6 +1,5 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Common;
@@ -19,7 +18,7 @@ namespace AMMS.Application.Services
         private readonly IProductionRepository _repo;
         private readonly IRealtimePublisher _hub;
         private readonly IOrderRepository _orderRepo;
-        private readonly AppDbContext _db;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
         private readonly IHubContext<RealtimeHub> _rt;
         private readonly NotificationService _notiService;
         private readonly IRequestRepository _requestRepo;
@@ -29,15 +28,15 @@ namespace AMMS.Application.Services
             IHubContext<RealtimeHub> rt,
             IProductionRepository repo,
             IRealtimePublisher hub,
-            AppDbContext db,
             IOrderRepository orderRepository,
             IRequestRepository requestRepository,
             NotificationService notiService,
             IWebHostEnvironment env,
             ICloudinaryFileStorageService fileStorage,
-            IProductionSchedulingService scheduling)
+            IProductionSchedulingService scheduling,
+            IProductionExecutionRepository productionExecutionRepo)
         {
-            _db = db;
+            _productionExecutionRepo = productionExecutionRepo;
             _rt = rt;
             _repo = repo;
             _hub = hub;
@@ -114,9 +113,7 @@ namespace AMMS.Application.Services
      int prodId,
      CancellationToken ct = default)
         {
-            var prod = await _db.productions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.prod_id == prodId, ct);
+            var prod = await _productionExecutionRepo.GetProductionWithTrackingByIdAsync(prodId, ct);
 
             if (prod == null)
                 return null;
@@ -147,9 +144,7 @@ namespace AMMS.Application.Services
                 if (!prod.order_id.HasValue || prod.order_id.Value <= 0)
                     throw new InvalidOperationException("Production chưa gắn với order.");
 
-                var ord = await _db.orders
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.order_id == prod.order_id.Value, ct);
+                var ord = await _productionExecutionRepo.GetOrderWithTrackingAsync(prod.order_id.Value, ct);
 
                 if (ord == null)
                     throw new InvalidOperationException("Order not found");
@@ -165,25 +160,13 @@ namespace AMMS.Application.Services
              */
             if (isGroupProduction)
             {
-                var memberOrders = await (
-                    from po in _db.prod_orders.AsNoTracking()
-                    join o in _db.orders.AsNoTracking()
-                        on po.order_id equals o.order_id
-                    where po.prod_id == prod.prod_id
-                          && po.status == "Active"
-                    select new
-                    {
-                        o.order_id,
-                        o.code,
-                        o.is_production_ready
-                    }
-                ).ToListAsync(ct);
+                var memberOrders = await _productionExecutionRepo.GetActiveMemberOrdersAsync(prod.prod_id, ct);
 
                 if (memberOrders.Count < 2)
                     throw new InvalidOperationException("Production ghép cần ít nhất 2 order active.");
 
                 var notReady = memberOrders
-                    .Where(x => !x.is_production_ready)
+                    .Where(x => x.is_production_ready != true)
                     .ToList();
 
                 if (notReady.Count > 0)
@@ -213,7 +196,7 @@ namespace AMMS.Application.Services
              * - SPLIT BE,DUT,DAN chỉ start khi GROUP PHU,CAN xong.
              */
             var dep = await ProductionDependencyValidator.CheckProductionCanStartAsync(
-                _db,
+                _productionExecutionRepo,
                 prod.prod_id,
                 ct);
 
@@ -246,29 +229,11 @@ namespace AMMS.Application.Services
             if (ord == null)
                 return null;
 
-            var prod = await _db.productions
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.prod_id)
-                .FirstOrDefaultAsync(ct);
+            var prod = await _productionExecutionRepo.GetLatestProductionByOrderIdAsync(orderId, ct);
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct);
+            var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, ct);
 
-            var item = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => new
-                {
-                    x.product_type_id,
-                    x.production_process,
-                    x.quantity
-                })
-                .FirstOrDefaultAsync(ct);
+            var item = await _productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct);
 
             var orderQty = req?.quantity ?? 0;
 
@@ -490,40 +455,25 @@ namespace AMMS.Application.Services
         {
             var shouldAutoSchedule = false;
 
-            var strategy = _db.Database.CreateExecutionStrategy();
-
-            var result = await strategy.ExecuteAsync(async () =>
+            var (result, _) = await _productionExecutionRepo.ExecuteInTransactionAsync(async txCt =>
             {
-                await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                var ord = await _db.orders
-                    .FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+                var ord = await _productionExecutionRepo.GetOrderTrackingAsync(orderId, txCt);
 
                 if (ord == null)
-                    return false;
+                    return ((bool result, bool rollback))(false, true);
 
-                var req = await _db.order_requests
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderByDescending(x => x.order_request_id)
-                    .FirstOrDefaultAsync(ct);
+                var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, txCt);
 
                 if (req == null)
                     throw new InvalidOperationException("Order request not found for this order.");
 
-                var prod = await _db.productions
-                    .Where(x =>
-                        x.order_id == orderId &&
-                        x.end_date == null &&
-                        x.prod_kind == "SINGLE")
-                    .OrderByDescending(x => x.prod_id)
-                    .FirstOrDefaultAsync(ct);
+                var prod = await _productionExecutionRepo.GetLatestSingleOpenProductionByOrderIdTrackingAsync(orderId, txCt);
 
                 prod ??= await EnsurePendingProductionShellAsync(
                     ord,
                     req,
                     managerId: null,
-                    ct);
+                    txCt);
 
                 if (string.Equals(prod.status, "InProcessing", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(prod.status, "Importing", StringComparison.OrdinalIgnoreCase)
@@ -554,22 +504,16 @@ namespace AMMS.Application.Services
                     prod.sub_product_used_qty = 0;
                     prod.nvl_qty = 0;
                     prod.production_approval_flow = null;
-                    await _db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(txCt);
 
-                    return true;
+                    return (true, false);
                 }
 
                 var orderQty = req.quantity ?? 0;
 
                 if (orderQty <= 0)
                 {
-                    orderQty = await _db.order_items
-                        .AsNoTracking()
-                        .Where(x => x.order_id == orderId)
-                        .OrderBy(x => x.item_id)
-                        .Select(x => x.quantity)
-                        .FirstOrDefaultAsync(ct);
+                    orderQty = (await _productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct))?.quantity ?? 0;
                 }
 
                 if (orderQty <= 0)
@@ -730,7 +674,7 @@ namespace AMMS.Application.Services
                         orderQty,
                         selectedSubOptionForAuto?.Sub.id,
                         selectedSubQtyForAuto,
-                        ct);
+                        txCt);
 
                     prod.production_approval_flow = ProductionApprovalFlowHelper.AutoSingleOption;
                     prod.status = "Pending";
@@ -740,10 +684,9 @@ namespace AMMS.Application.Services
                     ord.is_production_ready = true;
                     ord.production_id = prod.prod_id;
 
-                    await _db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(txCt);
 
-                    return true;
+                    return (true, false);
                 }
 
                 /*
@@ -763,10 +706,9 @@ namespace AMMS.Application.Services
                 prod.sub_product_used_qty = 0;
                 prod.nvl_qty = 0;
                 prod.production_approval_flow = ProductionApprovalFlowHelper.WaitingManager;
-                await _db.SaveChangesAsync(ct);
-                await tx.CommitAsync(ct);
+                await _productionExecutionRepo.SaveChangesAsync(txCt);
 
-                return true;
+                return (true, false);
             });
 
             return result;
@@ -804,9 +746,7 @@ namespace AMMS.Application.Services
             int prodId,
             CancellationToken ct)
         {
-            var prod = await _db.productions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.prod_id == prodId, ct);
+            var prod = await _productionExecutionRepo.GetProductionWithTrackingByIdAsync(prodId, ct);
 
             if (prod == null)
                 return false;
@@ -814,20 +754,7 @@ namespace AMMS.Application.Services
             if (string.Equals(prod.status, "Importing", StringComparison.OrdinalIgnoreCase))
                 return false;
 
-            var tasks = await (
-                from t in _db.tasks.AsNoTracking()
-                join pp0 in _db.product_type_processes.AsNoTracking()
-                    on t.process_id equals pp0.process_id into ppj
-                from pp in ppj.DefaultIfEmpty()
-                where t.prod_id == prodId
-                orderby t.seq_num, t.task_id
-                select new
-                {
-                    process_code = pp != null ? pp.process_code : null,
-                    t.status,
-                    t.end_time
-                }
-            ).ToListAsync(ct);
+            var tasks = await _productionExecutionRepo.GetTasksWithProcessCodesByProdIdAsync(prodId, ct);
 
             if (tasks.Count == 0)
                 return false;
@@ -952,8 +879,7 @@ namespace AMMS.Application.Services
             if (prod.sub_product_used_qty <= 0)
                 return;
 
-            var oldSubProduct = await _db.sub_products
-                .FirstOrDefaultAsync(x => x.id == prod.sub_product_id.Value, ct);
+            var oldSubProduct = await _productionExecutionRepo.GetSubProductEntityByIdTrackingAsync(prod.sub_product_id.Value, ct);
 
             if (oldSubProduct != null)
             {
@@ -1007,29 +933,7 @@ namespace AMMS.Application.Services
     int? overrideOrderQty = null,
     CancellationToken ct = default)
         {
-            var rows = await (
-                from oi in _db.order_items.AsNoTracking()
-                join b in _db.boms.AsNoTracking() on oi.item_id equals b.order_item_id
-                join m in _db.materials.AsNoTracking() on b.material_id equals m.material_id into mj
-                from m in mj.DefaultIfEmpty()
-                where oi.order_id == orderId
-                select new
-                {
-                    order_qty = overrideOrderQty.HasValue && overrideOrderQty.Value > 0 ? overrideOrderQty.Value : oi.quantity,
-                    b.material_id,
-                    b.material_code,
-                    b.material_name,
-                    b.unit,
-                    b.qty_total,
-                    b.qty_per_product,
-                    b.wastage_percent,
-                    material_exists = m != null,
-                    db_material_code = m != null ? m.code : null,
-                    db_material_name = m != null ? m.name : null,
-                    db_unit = m != null ? m.unit : null,
-                    stock_qty = m != null ? (m.stock_qty ?? 0m) : 0m
-                }
-            ).ToListAsync(ct);
+            var rows = await _productionExecutionRepo.GetBomReadinessRowsAsync(orderId, overrideOrderQty, ct);
 
             if (rows.Count == 0)
                 return new List<ProductionReadyMaterialDto>();
@@ -1038,9 +942,9 @@ namespace AMMS.Application.Services
                 .GroupBy(x => new
                 {
                     x.material_id,
-                    MaterialCode = !string.IsNullOrWhiteSpace(x.db_material_code) ? x.db_material_code : x.material_code,
-                    MaterialName = !string.IsNullOrWhiteSpace(x.db_material_name) ? x.db_material_name : x.material_name,
-                    Unit = !string.IsNullOrWhiteSpace(x.db_unit) ? x.db_unit : x.unit,
+                    MaterialCode = !string.IsNullOrWhiteSpace(x.db_material_code) ? x.db_material_code : x.bom_material_code,
+                    MaterialName = !string.IsNullOrWhiteSpace(x.db_material_name) ? x.db_material_name : x.bom_material_name,
+                    Unit = !string.IsNullOrWhiteSpace(x.db_unit) ? x.db_unit : x.bom_unit,
                     x.material_exists
                 })
                 .Select(g =>
@@ -1113,28 +1017,11 @@ namespace AMMS.Application.Services
     int orderId,
     CancellationToken ct = default)
         {
-            var prod = await _db.productions
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.prod_id)
-                .FirstOrDefaultAsync(ct);
+            var prod = await _productionExecutionRepo.GetLatestProductionByOrderIdAsync(orderId, ct);
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct);
+            var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, ct);
 
-            var firstItem = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => new
-                {
-                    x.product_type_id,
-                    x.production_process
-                })
-                .FirstOrDefaultAsync(ct);
+            var firstItem = await _productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct);
 
             int? productTypeId = prod?.product_type_id ?? firstItem?.product_type_id;
 
@@ -1144,11 +1031,7 @@ namespace AMMS.Application.Services
 
                 if (!string.IsNullOrWhiteSpace(productTypeCode))
                 {
-                    productTypeId = await _db.product_types
-                        .AsNoTracking()
-                        .Where(x => x.code == productTypeCode)
-                        .Select(x => (int?)x.product_type_id)
-                        .FirstOrDefaultAsync(ct);
+                    productTypeId = await _productionExecutionRepo.GetProductTypeIdByExactCodeAsync(productTypeCode, ct);
                 }
             }
 
@@ -1159,26 +1042,10 @@ namespace AMMS.Application.Services
 
             if (req != null)
             {
-                var estQuery = _db.cost_estimates
-                    .AsNoTracking()
-                    .Where(x => x.order_request_id == req.order_request_id);
-
-                if (req.accepted_estimate_id.HasValue && req.accepted_estimate_id.Value > 0)
-                {
-                    estimateProductionProcesses = await estQuery
-                        .Where(x => x.estimate_id == req.accepted_estimate_id.Value)
-                        .Select(x => x.production_processes)
-                        .FirstOrDefaultAsync(ct);
-                }
-
-                if (string.IsNullOrWhiteSpace(estimateProductionProcesses))
-                {
-                    estimateProductionProcesses = await estQuery
-                        .OrderByDescending(x => x.is_active)
-                        .ThenByDescending(x => x.estimate_id)
-                        .Select(x => x.production_processes)
-                        .FirstOrDefaultAsync(ct);
-                }
+                estimateProductionProcesses = await _productionExecutionRepo.GetEstimateProcessCsvAsync(
+                    req.order_request_id,
+                    req.accepted_estimate_id,
+                    ct);
             }
 
             var selectedProcessesCsv = !string.IsNullOrWhiteSpace(firstItem?.production_process)
@@ -1190,13 +1057,7 @@ namespace AMMS.Application.Services
             // Ưu tiên lấy theo task nếu production đã có task.
             if (prod != null)
             {
-                var tasks = await _db.tasks
-                    .Include(x => x.process)
-                    .AsNoTracking()
-                    .Where(x => x.prod_id == prod.prod_id)
-                    .OrderBy(x => x.seq_num)
-                    .ThenBy(x => x.task_id)
-                    .ToListAsync(ct);
+                var tasks = await _productionExecutionRepo.GetTasksTrackingByProdIdAsync(prod.prod_id, ct);
 
                 if (tasks.Count > 0)
                 {
@@ -1218,21 +1079,16 @@ namespace AMMS.Application.Services
             // Nếu chưa có task thì fallback sang product_type_process.
             if (targets.Count == 0)
             {
-                var routeSteps = await _db.product_type_processes
-                    .AsNoTracking()
-                    .Where(x =>
-                        x.product_type_id == productTypeId.Value &&
-                        (x.is_active ?? true))
-                    .OrderBy(x => x.seq_num)
+                var routeSteps = (await _productionExecutionRepo.GetProcessCodesWithIdByProductTypeAsync(productTypeId.Value, ct))
                     .Select(x => new MachineReadinessTarget
                     {
                         process_id = x.process_id,
                         seq_num = x.seq_num,
                         process_code = x.process_code,
                         process_name = x.process_name,
-                        machine_code = x.machine
+                        machine_code = null
                     })
-                    .ToListAsync(ct);
+                    .ToList();
 
                 targets = ResolveFixedMachineTargets(routeSteps, selectedProcessesCsv);
             }
@@ -1240,12 +1096,7 @@ namespace AMMS.Application.Services
             if (targets.Count == 0)
                 return new List<ProductionReadyMachineDto>();
 
-            var allMachines = await _db.machines
-                .AsNoTracking()
-                .Where(x => x.is_active)
-                .OrderBy(x => x.process_code)
-                .ThenBy(x => x.machine_code)
-                .ToListAsync(ct);
+            var allMachines = await _productionExecutionRepo.GetActiveMachinesOrderedByProcessAsync(ct);
 
             var result = new List<ProductionReadyMachineDto>();
 
@@ -1640,11 +1491,7 @@ namespace AMMS.Application.Services
     int orderId,
     CancellationToken ct = default)
         {
-            var prod = await _db.productions
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.prod_id)
-                .FirstOrDefaultAsync(ct);
+            var prod = await _productionExecutionRepo.GetLatestProductionByOrderIdAsync(orderId, ct);
 
             if (prod == null)
                 return null;
@@ -1656,41 +1503,23 @@ namespace AMMS.Application.Services
 
             if (!productTypeId.HasValue || productTypeId.Value <= 0)
             {
-                productTypeId = await _db.order_items
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderBy(x => x.item_id)
-                    .Select(x => x.product_type_id)
-                    .FirstOrDefaultAsync(ct);
+                productTypeId = await _productionExecutionRepo.GetOrderItemProductTypeIdAsync(orderId, ct);
             }
 
             if (!productTypeId.HasValue || productTypeId.Value <= 0)
             {
-                var req = await _db.order_requests
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderByDescending(x => x.order_request_id)
-                    .FirstOrDefaultAsync(ct);
+                var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, ct);
 
                 if (req != null && !string.IsNullOrWhiteSpace(req.product_type))
                 {
-                    productTypeId = await _db.product_types
-                        .AsNoTracking()
-                        .Where(x => x.code == req.product_type)
-                        .Select(x => (int?)x.product_type_id)
-                        .FirstOrDefaultAsync(ct);
+                    productTypeId = await _productionExecutionRepo.GetProductTypeIdByExactCodeAsync(req.product_type, ct);
                 }
             }
 
             if (!productTypeId.HasValue || productTypeId.Value <= 0)
                 throw new InvalidOperationException("Cannot resolve product_type_id for scheduling.");
 
-            var productionProcessCsv = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => x.production_process)
-                .FirstOrDefaultAsync(ct);
+            var productionProcessCsv = await _productionExecutionRepo.GetOrderItemProcessCsvAsync(orderId, ct);
 
             var scheduledProdId = await _scheduling.ScheduleOrderAsync(
                 orderId: orderId,
@@ -1733,9 +1562,7 @@ namespace AMMS.Application.Services
 
             orderQty = orderQty > 0 ? orderQty : ctx.order_qty;
 
-            var sub = await _db.sub_products
-                .Include(x => x.product_type)
-                .FirstOrDefaultAsync(x => x.id == subProductId, ct);
+            var sub = await _productionExecutionRepo.GetSubProductEntityWithTypeByIdTrackingAsync(subProductId, ct);
 
             if (sub == null)
                 throw new InvalidOperationException($"Không tìm thấy bán thành phẩm sub_id={subProductId}.");
@@ -1775,7 +1602,7 @@ namespace AMMS.Application.Services
             }
 
             var expected = await SubProductCompatibilityHelper.BuildSignatureForOrderStageAsync(
-                _db,
+                _productionExecutionRepo,
                 orderId,
                 sub.product_process,
                 orderQty,
@@ -1824,11 +1651,7 @@ namespace AMMS.Application.Services
              * Chỉ rollback task có is_taken_sub_product = true,
              * không đụng task do nhân sự scan thật.
              */
-            var tasks = await _db.tasks
-                .Where(x =>
-                    x.prod_id == prodId &&
-                    x.is_taken_sub_product == true)
-                .ToListAsync(ct);
+            var tasks = await _productionExecutionRepo.GetSubProductTakenTasksTrackingAsync(prodId, ct);
 
             if (tasks.Count == 0)
                 return;
@@ -1837,16 +1660,9 @@ namespace AMMS.Application.Services
                 .Select(x => x.task_id)
                 .ToList();
 
-            var logs = await _db.task_logs
-                .Where(x =>
-                    x.task_id.HasValue &&
-                    taskIds.Contains(x.task_id.Value) &&
-                    x.action_type == "Finished" &&
-                    x.scanned_code != null &&
-                    x.scanned_code.StartsWith("SUB_PRODUCT-"))
-                .ToListAsync(ct);
+            var logs = await _productionExecutionRepo.GetSubProductAutoFinishLogsTrackingAsync(taskIds, ct);
 
-            _db.task_logs.RemoveRange(logs);
+            _productionExecutionRepo.RemoveTaskLogs(logs);
 
             foreach (var t in tasks)
             {
@@ -1899,12 +1715,7 @@ namespace AMMS.Application.Services
             if (selectedCodes.Count == 0)
                 return;
 
-            var tasks = await _db.tasks
-                .Include(x => x.process)
-                .Where(x => x.prod_id == prod.prod_id)
-                .OrderBy(x => x.seq_num)
-                .ThenBy(x => x.task_id)
-                .ToListAsync(ct);
+            var tasks = await _productionExecutionRepo.GetTasksWithProcessTrackingByProdIdAsync(prod.prod_id, ct);
 
             /*
              * Nếu task chưa được tạo thì return.
@@ -1959,16 +1770,7 @@ namespace AMMS.Application.Services
                 /*
                  * Không đụng task đã chạy thật.
                  */
-                var hasRealFinishLog = await _db.task_logs
-                    .AsNoTracking()
-                    .AnyAsync(x =>
-                        x.task_id == t.task_id &&
-                        x.action_type == "Finished" &&
-                        (
-                            x.scanned_code == null ||
-                            !x.scanned_code.StartsWith("SUB_PRODUCT-")
-                        ),
-                        ct);
+                var hasRealFinishLog = await _productionExecutionRepo.HasRealFinishLogAsync(t.task_id, ct);
 
                 if (hasRealFinishLog)
                     continue;
@@ -2010,18 +1812,11 @@ namespace AMMS.Application.Services
                 t.reason = reason;
                 t.is_taken_sub_product = true;
 
-                var hasAutoLog = await _db.task_logs
-                    .AsNoTracking()
-                    .AnyAsync(x =>
-                        x.task_id == t.task_id &&
-                        x.action_type == "Finished" &&
-                        x.scanned_code != null &&
-                        x.scanned_code.StartsWith("SUB_PRODUCT-"),
-                        ct);
+                var hasAutoLog = await _productionExecutionRepo.HasSubProductAutoLogAsync(t.task_id, ct);
 
                 if (!hasAutoLog)
                 {
-                    await _db.task_logs.AddAsync(new task_log
+                    await _productionExecutionRepo.AddTaskLogAsync(new task_log
                     {
                         task_id = t.task_id,
                         scanned_code = $"SUB_PRODUCT-{selectedSubProduct.id}-TASK-{t.task_id}",
@@ -2034,7 +1829,7 @@ namespace AMMS.Application.Services
                         reference_input_json = null,
                         output_json = null,
                         report_image_url = null
-                    }, ct);
+                    });
                 }
             }
         }
@@ -2113,20 +1908,13 @@ namespace AMMS.Application.Services
 
             if (scheduledProdId.HasValue && scheduledProdId.Value > 0)
             {
-                prod = await _db.productions
-                    .FirstOrDefaultAsync(x =>
-                        x.prod_id == scheduledProdId.Value &&
-                        x.order_id == orderId,
-                        ct);
+                prod = await _productionExecutionRepo.GetProductionByProdIdAndOrderIdTrackingAsync(
+                    scheduledProdId.Value,
+                    orderId,
+                    ct);
             }
 
-            prod ??= await _db.productions
-                .Where(x =>
-                    x.order_id == orderId &&
-                    x.prod_kind == "SINGLE" &&
-                    x.prod_method == "SUB")
-                .OrderByDescending(x => x.prod_id)
-                .FirstOrDefaultAsync(ct);
+            prod ??= await _productionExecutionRepo.GetLatestSingleSubProductionByOrderIdAsync(orderId, ct);
 
             if (prod == null)
                 return;
@@ -2140,8 +1928,9 @@ namespace AMMS.Application.Services
             if (!prod.sub_product_id.HasValue || prod.sub_product_id.Value <= 0)
                 return;
 
-            var selectedSubProduct = await _db.sub_products
-                .FirstOrDefaultAsync(x => x.id == prod.sub_product_id.Value, ct);
+            var selectedSubProduct = await _productionExecutionRepo.GetSubProductEntityByIdTrackingAsync(
+                prod.sub_product_id.Value,
+                ct);
 
             if (selectedSubProduct == null)
                 return;
@@ -2149,26 +1938,10 @@ namespace AMMS.Application.Services
             var orderQty = prod.sub_product_used_qty;
 
             if (orderQty <= 0)
-            {
-                orderQty = await _db.order_items
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderBy(x => x.item_id)
-                    .Select(x => x.quantity)
-                    .FirstOrDefaultAsync(ct);
-            }
+                orderQty = (int)await _productionExecutionRepo.GetOrderItemQtyAsync(orderId, ct);
 
             if (orderQty <= 0)
-            {
-                var reqQty = await _db.order_requests
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderByDescending(x => x.order_request_id)
-                    .Select(x => x.quantity)
-                    .FirstOrDefaultAsync(ct);
-
-                orderQty = reqQty ?? 0;
-            }
+                orderQty = (int)(await _productionExecutionRepo.GetLatestRequestQuantityValueAsync(orderId, ct) ?? 0);
 
             if (orderQty <= 0)
                 orderQty = 1;
@@ -2179,7 +1952,7 @@ namespace AMMS.Application.Services
                 orderQty,
                 ct);
 
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
         }
 
         private static string NormProcessCodeForSubProduct(string? code)
@@ -2222,23 +1995,12 @@ namespace AMMS.Application.Services
             int orderId,
             CancellationToken ct)
         {
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct);
+            var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, ct);
 
             var orderQty = req?.quantity ?? 0;
 
             if (orderQty <= 0)
-            {
-                orderQty = await _db.order_items
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderBy(x => x.item_id)
-                    .Select(x => x.quantity)
-                    .FirstOrDefaultAsync(ct);
-            }
+                orderQty = (int)await _productionExecutionRepo.GetOrderItemQtyAsync(orderId, ct);
 
             if (orderQty <= 0)
                 orderQty = 1;
@@ -2247,23 +2009,10 @@ namespace AMMS.Application.Services
 
             if (req != null)
             {
-                if (req.accepted_estimate_id.HasValue &&
-                    req.accepted_estimate_id.Value > 0)
-                {
-                    est = await _db.cost_estimates
-                        .AsNoTracking()
-                        .FirstOrDefaultAsync(x =>
-                            x.estimate_id == req.accepted_estimate_id.Value &&
-                            x.order_request_id == req.order_request_id,
-                            ct);
-                }
-
-                est ??= await _db.cost_estimates
-                    .AsNoTracking()
-                    .Where(x => x.order_request_id == req.order_request_id)
-                    .OrderByDescending(x => x.is_active)
-                    .ThenByDescending(x => x.estimate_id)
-                    .FirstOrDefaultAsync(ct);
+                est = await _productionExecutionRepo.GetAcceptedOrLatestEstimateByRequestAsync(
+                    req.order_request_id,
+                    req.accepted_estimate_id,
+                    ct);
             }
 
             var sheetsRequired = Math.Max(est?.sheets_required ?? 0, 0);
@@ -2403,8 +2152,7 @@ namespace AMMS.Application.Services
             if (aliases.Count == 0)
                 return null;
 
-            var allMaterials = await _db.materials
-                .ToListAsync(ct);
+            var allMaterials = await _productionExecutionRepo.GetAllMaterialsTrackingAsync(ct);
 
             foreach (var alias in aliases)
             {
@@ -2525,11 +2273,7 @@ namespace AMMS.Application.Services
 
                 if (subProductId.HasValue && subProductId.Value > 0)
                 {
-                    var subProcess = await _db.sub_products
-                        .AsNoTracking()
-                        .Where(x => x.id == subProductId.Value)
-                        .Select(x => x.product_process)
-                        .FirstOrDefaultAsync(ct);
+                    var subProcess = await _productionExecutionRepo.GetSubProductProcessByIdAsync(subProductId.Value, ct);
 
                     subCodes = ParseProductionProcessCodesForReserve(subProcess)
                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -2682,29 +2426,11 @@ namespace AMMS.Application.Services
     int orderId,
     CancellationToken ct)
         {
-            var prod = await _db.productions
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.prod_id)
-                .FirstOrDefaultAsync(ct);
+            var prod = await _productionExecutionRepo.GetLatestProductionByOrderIdAsync(orderId, ct);
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct);
+            var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, ct);
 
-            var item = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => new
-                {
-                    x.product_type_id,
-                    x.production_process,
-                    x.quantity
-                })
-                .FirstOrDefaultAsync(ct);
+            var item = await _productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct);
 
             var productTypeId = prod?.product_type_id ?? item?.product_type_id;
 
@@ -2758,20 +2484,11 @@ namespace AMMS.Application.Services
              *
              * Không check NVL ở query này vì logic NVL phụ thuộc stage của sub_product.
              */
-            var candidates = await _db.sub_products
-                .AsNoTracking()
-                .Include(x => x.product_type)
-                .Where(x =>
-                    x.is_active == true &&
-                    x.is_imported == true &&
-                    x.quantity > 0 &&
-                    x.product_type_id == ctx.product_type_id &&
-                    x.width == ctx.width &&
-                    x.length == ctx.length)
-                .OrderByDescending(x => x.quantity)
-                .ThenByDescending(x => x.updated_at)
-                .ThenByDescending(x => x.id)
-                .ToListAsync(ct);
+            var candidates = await _productionExecutionRepo.GetCompatibleSubProductCandidatesAsync(
+                ctx.product_type_id,
+                ctx.width,
+                ctx.length,
+                ct);
 
             var result = new List<ValidSubProductOption>();
 
@@ -2811,7 +2528,7 @@ namespace AMMS.Application.Services
                  * - nếu sub có BOI thì check wave
                  */
                 var expected = await SubProductCompatibilityHelper.BuildSignatureForOrderStageAsync(
-                    _db,
+                    _productionExecutionRepo,
                     orderId,
                     sub.product_process,
                     orderQty,
@@ -2914,7 +2631,7 @@ namespace AMMS.Application.Services
             var result = new List<ProductionMethodCostOptionDto>();
 
             var est = await SubProductCompatibilityHelper.LoadAcceptedEstimateByOrderIdAsync(
-                _db,
+                _productionExecutionRepo,
                 orderId,
                 ct);
 
@@ -2951,15 +2668,13 @@ namespace AMMS.Application.Services
                     ? orderRouteCsv
                     : est.production_processes);
 
-            var processCosts = await _db.cost_estimate_processes
-                .AsNoTracking()
-                .Where(x => x.estimate_id == est.estimate_id)
+            var processCosts = (await _productionExecutionRepo.GetProcessCostRowsAsync(est.estimate_id, ct))
                 .Select(x => new EstimateProcessCostRow
                 {
                     process_code = x.process_code,
                     total_cost = x.total_cost
                 })
-                .ToListAsync(ct);
+                .ToList();
 
             /*
              * NVL:
@@ -3196,8 +2911,7 @@ namespace AMMS.Application.Services
     int? userId,
     CancellationToken ct = default)
         {
-            var prod = await _db.productions
-                .FirstOrDefaultAsync(x => x.prod_id == prodId, ct);
+            var prod = await _productionExecutionRepo.GetProductionTrackedByIdAsync(prodId, ct);
 
             if (prod == null)
                 throw new InvalidOperationException("Không tìm thấy production.");
@@ -3223,8 +2937,7 @@ namespace AMMS.Application.Services
 
                     if (prod.order_id.HasValue)
                     {
-                        var ord = await _db.orders
-                            .FirstOrDefaultAsync(x => x.order_id == prod.order_id.Value, ct);
+                        var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(prod.order_id.Value, ct);
 
                         if (ord != null &&
                             !string.Equals(ord.status, "Importing", StringComparison.OrdinalIgnoreCase) &&
@@ -3235,9 +2948,7 @@ namespace AMMS.Application.Services
                             ord.status = "InProcessing";
                         }
 
-                        var reqs = await _db.order_requests
-                            .Where(x => x.order_id == prod.order_id.Value)
-                            .ToListAsync(ct);
+                        var reqs = await _productionExecutionRepo.GetRequestsTrackingByOrderIdAsync(prod.order_id.Value, ct);
 
                         foreach (var req in reqs)
                         {
@@ -3251,7 +2962,7 @@ namespace AMMS.Application.Services
                         }
                     }
 
-                    await _db.SaveChangesAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(ct);
 
                     return new
                     {
@@ -3279,9 +2990,7 @@ namespace AMMS.Application.Services
                 /*
                  * Nếu production chưa xong task, không ép Importing.
                  */
-                var refreshed = await _db.productions
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.prod_id == prod.prod_id, ct);
+                var refreshed = await _productionExecutionRepo.GetProductionWithTrackingByIdAsync(prod.prod_id, ct);
 
                 return new
                 {
@@ -3293,9 +3002,7 @@ namespace AMMS.Application.Services
                 };
             }
 
-            var updated = await _db.productions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.prod_id == prod.prod_id, ct);
+            var updated = await _productionExecutionRepo.GetProductionWithTrackingByIdAsync(prod.prod_id, ct);
 
             return new
             {
@@ -3319,8 +3026,7 @@ namespace AMMS.Application.Services
     string reason,
     CancellationToken ct)
         {
-            var prod = await _db.productions
-                .FirstOrDefaultAsync(x => x.prod_id == prodId, ct);
+            var prod = await _productionExecutionRepo.GetProductionTrackedByIdAsync(prodId, ct);
 
             if (prod == null)
                 throw new InvalidOperationException("Production not found.");
@@ -3337,20 +3043,16 @@ namespace AMMS.Application.Services
             if (prod.sub_product_used_qty <= 0)
                 throw new InvalidOperationException("Production SUB chưa có số lượng BTP đã xuất.");
 
-            var ord = await _db.orders
-                .FirstOrDefaultAsync(x => x.order_id == prod.order_id.Value, ct);
+            var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(prod.order_id.Value, ct);
 
             if (ord == null)
                 throw new InvalidOperationException("Order not found.");
 
-            var orderReq = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == ord.order_id)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct);
+            var orderReq = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(ord.order_id, ct);
 
-            var selectedSubProduct = await _db.sub_products
-                .FirstOrDefaultAsync(x => x.id == prod.sub_product_id.Value, ct);
+            var selectedSubProduct = await _productionExecutionRepo.GetSubProductEntityByIdTrackingAsync(
+                prod.sub_product_id.Value,
+                ct);
 
             if (selectedSubProduct == null)
                 throw new InvalidOperationException("Sub product not found.");
@@ -3382,11 +3084,7 @@ namespace AMMS.Application.Services
 
             var now = AppTime.NowVnUnspecified();
 
-            var productTypeName = await _db.product_types
-                .AsNoTracking()
-                .Where(x => x.product_type_id == selectedSubProduct.product_type_id)
-                .Select(x => x.name)
-                .FirstOrDefaultAsync(ct);
+            var productTypeName = await _productionExecutionRepo.GetProductTypeNameByIdAsync(selectedSubProduct.product_type_id, ct);
 
             var receiptNo = $"PXBTP-{now:yyyyMMddHHmmss}-{prod.prod_id}";
             var fileName = $"{receiptNo}.pdf";
@@ -3515,7 +3213,7 @@ namespace AMMS.Application.Services
 
             prod.sub_product_issue_file = url;
 
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
             return url;
         }
@@ -3524,23 +3222,10 @@ namespace AMMS.Application.Services
     order_request orderReq,
     CancellationToken ct)
         {
-            cost_estimate? estimate = null;
-
-            if (orderReq.accepted_estimate_id.HasValue &&
-                orderReq.accepted_estimate_id.Value > 0)
-            {
-                estimate = await _db.cost_estimates
-                    .FirstOrDefaultAsync(x =>
-                        x.estimate_id == orderReq.accepted_estimate_id.Value &&
-                        x.order_request_id == orderReq.order_request_id,
-                        ct);
-            }
-
-            estimate ??= await _db.cost_estimates
-                .Where(x => x.order_request_id == orderReq.order_request_id)
-                .OrderByDescending(x => x.is_active)
-                .ThenByDescending(x => x.estimate_id)
-                .FirstOrDefaultAsync(ct);
+            var estimate = await _productionExecutionRepo.GetAcceptedOrLatestEstimateWithTrackingAsync(
+                orderReq.order_request_id,
+                orderReq.accepted_estimate_id,
+                ct);
 
             if (estimate == null)
                 throw new InvalidOperationException("Không tìm thấy cost_estimate để reserve NVL.");
@@ -3929,28 +3614,14 @@ namespace AMMS.Application.Services
     int? managerId,
     CancellationToken ct)
         {
-            var existing = await _db.productions
-                .Where(x =>
-                    x.order_id == ord.order_id &&
-                    x.end_date == null &&
-                    (
-                        x.prod_kind == null ||
-                        x.prod_kind == "SINGLE"
-                    ))
-                .OrderByDescending(x => x.prod_id)
-                .FirstOrDefaultAsync(ct);
+            var existing = await _productionExecutionRepo.GetLatestPendingSingleShellByOrderIdAsync(ord.order_id, ct);
 
             if (existing != null)
                 return existing;
 
             var now = AppTime.NowVnUnspecified();
 
-            var productTypeId = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == ord.order_id)
-                .OrderBy(x => x.item_id)
-                .Select(x => x.product_type_id)
-                .FirstOrDefaultAsync(ct);
+            var productTypeId = await _productionExecutionRepo.GetOrderItemProductTypeIdAsync(ord.order_id, ct);
 
             if (!productTypeId.HasValue || productTypeId.Value <= 0)
             {
@@ -3984,13 +3655,13 @@ namespace AMMS.Application.Services
                     ct)
             };
 
-            await _db.productions.AddAsync(prod, ct);
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.AddProductionAsync(prod);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
             prod.code = $"PROD-{prod.prod_id:00000}";
             ord.production_id = prod.prod_id;
 
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
             return prod;
         }
@@ -4004,16 +3675,7 @@ namespace AMMS.Application.Services
 
             var codeOrName = req.product_type.Trim();
 
-            return await _db.product_types
-                .AsNoTracking()
-                .Where(x =>
-                    x.is_active == true &&
-                    (
-                        x.code == codeOrName ||
-                        x.name == codeOrName
-                    ))
-                .Select(x => (int?)x.product_type_id)
-                .FirstOrDefaultAsync(ct);
+            return await _productionExecutionRepo.GetProductTypeIdByCodeOrNameAsync(codeOrName, ct);
         }
 
         public async Task<ConfirmProductionScheduleResponse> ConfirmScheduleAsync(
@@ -4022,15 +3684,9 @@ namespace AMMS.Application.Services
     bool? isPriority = null,
     CancellationToken ct = default)
         {
-            var strategy = _db.Database.CreateExecutionStrategy();
-
-            return await strategy.ExecuteAsync(async () =>
+            return await _productionExecutionRepo.ExecuteInTransactionAsync<ConfirmProductionScheduleResponse>(async txCt =>
             {
-                await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                var prod = await _db.productions
-                    .FirstOrDefaultAsync(x => x.prod_id == prodId, ct);
-
+                var prod = await _productionExecutionRepo.GetProductionTrackedByIdAsync(prodId, txCt);
                 if (prod == null)
                     throw new InvalidOperationException("Production not found.");
 
@@ -4064,7 +3720,7 @@ namespace AMMS.Application.Services
                     var issueFile = await ConfirmGroupProductionIssueAsync(
                         prod,
                         confirmedByUserId,
-                        ct);
+                        txCt);
 
                     prod.status = "Scheduled";
                     prod.actual_start_date = null;
@@ -4075,14 +3731,13 @@ namespace AMMS.Application.Services
 
                     prod.planned_start_date ??= await ResolveProductionPlannedStartFromTasksAsync(
                         prod.prod_id,
-                        ct);
+                        txCt);
 
                     prod.planned_end_date = await ResolveProductionPlannedEndFromTasksAsync(
                         prod.prod_id,
-                        ct);
+                        txCt);
 
-                    await _db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(txCt);
 
                     return new ConfirmProductionScheduleResponse
                     {
@@ -4105,8 +3760,7 @@ namespace AMMS.Application.Services
                 if (!prod.order_id.HasValue || prod.order_id.Value <= 0)
                     throw new InvalidOperationException("Production chưa gắn order.");
 
-                var order = await _db.orders
-                    .FirstOrDefaultAsync(x => x.order_id == prod.order_id.Value, ct)
+                var order = await _productionExecutionRepo.GetOrderForUpdateAsync(prod.order_id.Value, txCt)
                     ?? throw new InvalidOperationException("Order not found.");
 
                 if (!order.layout_confirmed)
@@ -4118,11 +3772,9 @@ namespace AMMS.Application.Services
                 var issueFileSingleOrSplit = await ConfirmSingleOrSplitProductionIssueAsync(
                     prod,
                     confirmedByUserId,
-                    ct);
+                    txCt);
 
-                var hasTasks = await _db.tasks
-                    .AsNoTracking()
-                    .AnyAsync(x => x.prod_id == prod.prod_id, ct);
+                var hasTasks = await _productionExecutionRepo.HasTasksAsync(prod.prod_id, txCt);
 
                 var isSplit = string.Equals(
                     prod.prod_kind,
@@ -4131,12 +3783,11 @@ namespace AMMS.Application.Services
 
                 if (!hasTasks && !isSplit)
                 {
-                    await _db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(txCt);
 
                     var scheduledProdId = await ScheduleTasksAfterMethodAsync(
                         order.order_id,
-                        ct);
+                        txCt);
 
                     var finalProdId = scheduledProdId.HasValue && scheduledProdId.Value > 0
                         ? scheduledProdId.Value
@@ -4147,7 +3798,7 @@ namespace AMMS.Application.Services
                         order.order_id,
                         issueFileSingleOrSplit,
                         isPriority,
-                        ct);
+                        txCt);
 
                     return new ConfirmProductionScheduleResponse
                     {
@@ -4172,9 +3823,7 @@ namespace AMMS.Application.Services
                     order.order_id,
                     issueFileSingleOrSplit,
                     isPriority,
-                    ct);
-
-                await tx.CommitAsync(ct);
+                    txCt);
 
                 return new ConfirmProductionScheduleResponse
                 {
@@ -4199,12 +3848,10 @@ namespace AMMS.Application.Services
     bool? isPriority,
     CancellationToken ct)
         {
-            var prod = await _db.productions
-                .FirstOrDefaultAsync(x => x.prod_id == prodId, ct)
+            var prod = await _productionExecutionRepo.GetProductionTrackedByIdAsync(prodId, ct)
                 ?? throw new InvalidOperationException($"Không tìm thấy production prod_id={prodId}.");
 
-            var order = await _db.orders
-                .FirstOrDefaultAsync(x => x.order_id == orderId, ct)
+            var order = await _productionExecutionRepo.GetOrderForUpdateAsync(orderId, ct)
                 ?? throw new InvalidOperationException($"Không tìm thấy order_id={orderId}.");
 
             if (string.Equals(prod.status, "InProcessing", StringComparison.OrdinalIgnoreCase) ||
@@ -4257,7 +3904,7 @@ namespace AMMS.Application.Services
                 orderId,
                 ct);
 
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
             return prod;
         }
@@ -4266,9 +3913,7 @@ namespace AMMS.Application.Services
             int orderId,
             CancellationToken ct)
         {
-            var requests = await _db.order_requests
-                .Where(x => x.order_id == orderId)
-                .ToListAsync(ct);
+            var requests = await _productionExecutionRepo.GetRequestsTrackingByOrderIdAsync(orderId, ct);
 
             foreach (var req in requests)
             {
@@ -4290,19 +3935,13 @@ namespace AMMS.Application.Services
     int prodId,
     CancellationToken ct)
         {
-            return await _db.tasks
-                .AsNoTracking()
-                .Where(x => x.prod_id == prodId)
-                .MaxAsync(x => x.planned_end_time, ct);
+            return await _productionExecutionRepo.GetMaxPlannedEndTimeAsync(prodId, ct);
         }
         private async Task<DateTime?> ResolveProductionPlannedStartFromTasksAsync(
     int prodId,
     CancellationToken ct)
         {
-            return await _db.tasks
-                .AsNoTracking()
-                .Where(x => x.prod_id == prodId)
-                .MinAsync(x => x.planned_start_time, ct);
+            return await _productionExecutionRepo.GetMinPlannedStartTimeAsync(prodId, ct);
         }
         private async Task<ProductionMethodAvailability> ResolveProductionMethodAvailabilityAsync(
     order ord,
@@ -4312,12 +3951,7 @@ namespace AMMS.Application.Services
         {
             var orderId = ord.order_id;
 
-            var orderQty = req.quantity ?? await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => x.quantity)
-                .FirstOrDefaultAsync(ct);
+            var orderQty = req.quantity ?? (int)await _productionExecutionRepo.GetOrderItemQtyAsync(orderId, ct);
 
             if (orderQty <= 0)
                 throw new InvalidOperationException("Số lượng order không hợp lệ.");
@@ -4433,19 +4067,12 @@ namespace AMMS.Application.Services
             if (orderId <= 0)
                 throw new InvalidOperationException("order_id không hợp lệ.");
 
-            var strategy = _db.Database.CreateExecutionStrategy();
-
-            return await strategy.ExecuteAsync(async () =>
+            return await _productionExecutionRepo.ExecuteInTransactionAsync<AutoCreatePendingProductionResultDto>(async txCt =>
             {
-                await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                var ord = await _db.orders
-                    .FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+                var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(orderId, txCt);
 
                 if (ord == null)
                 {
-                    await tx.CommitAsync(ct);
-
                     return new AutoCreatePendingProductionResultDto
                     {
                         created = false,
@@ -4456,8 +4083,6 @@ namespace AMMS.Application.Services
 
                 if (!ord.layout_confirmed)
                 {
-                    await tx.CommitAsync(ct);
-
                     return new AutoCreatePendingProductionResultDto
                     {
                         created = false,
@@ -4468,8 +4093,6 @@ namespace AMMS.Application.Services
 
                 if (!string.Equals(ord.status, "Pending", StringComparison.OrdinalIgnoreCase))
                 {
-                    await tx.CommitAsync(ct);
-
                     return new AutoCreatePendingProductionResultDto
                     {
                         created = false,
@@ -4478,15 +4101,10 @@ namespace AMMS.Application.Services
                     };
                 }
 
-                var req = await _db.order_requests
-                    .Where(x => x.order_id == orderId)
-                    .OrderByDescending(x => x.order_request_id)
-                    .FirstOrDefaultAsync(ct);
+                var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, txCt);
 
                 if (req == null)
                 {
-                    await tx.CommitAsync(ct);
-
                     return new AutoCreatePendingProductionResultDto
                     {
                         created = false,
@@ -4495,16 +4113,7 @@ namespace AMMS.Application.Services
                     };
                 }
 
-                var existingProd = await _db.productions
-                    .Where(x =>
-                        x.order_id == orderId &&
-                        x.end_date == null &&
-                        (
-                            x.prod_kind == null ||
-                            x.prod_kind == "SINGLE"
-                        ))
-                    .OrderByDescending(x => x.prod_id)
-                    .FirstOrDefaultAsync(ct);
+                var existingProd = await _productionExecutionRepo.GetLatestPendingSingleShellByOrderIdAsync(orderId, txCt);
 
                 /*
                  * FIX:
@@ -4515,8 +4124,6 @@ namespace AMMS.Application.Services
                 if (existingProd != null &&
                     IsProductionMethodAlreadyApprovedForAutoSingleOption(existingProd, ord))
                 {
-                    await tx.CommitAsync(ct);
-
                     return new AutoCreatePendingProductionResultDto
                     {
                         created = false,
@@ -4538,7 +4145,7 @@ namespace AMMS.Application.Services
                     ord,
                     req,
                     existingProd,
-                    ct);
+                    txCt);
 
                 /*
                  * Nếu 0 hoặc 2+ method thì không auto duyệt.
@@ -4561,8 +4168,7 @@ namespace AMMS.Application.Services
                     ord.is_production_ready = false;
                     ord.is_enough = false;
 
-                    await _db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(txCt);
 
                     return new AutoCreatePendingProductionResultDto
                     {
@@ -4583,10 +4189,10 @@ namespace AMMS.Application.Services
                     ord,
                     req,
                     managerId: null,
-                    ct);
+                    txCt);
 
-                await RollbackPreviousSubProductSelectionAsync(prod, ct);
-                await RollbackSubProductFinishedTasksAsync(prod.prod_id, ct);
+                await RollbackPreviousSubProductSelectionAsync(prod, txCt);
+                await RollbackSubProductFinishedTasksAsync(prod.prod_id, txCt);
 
                 await ApplyAutoProductionMethodAsync(
                     ord,
@@ -4596,7 +4202,7 @@ namespace AMMS.Application.Services
                     availability.order_qty,
                     availability.matched_sub_product_id,
                     availability.matched_sub_product_qty,
-                    ct);
+                    txCt);
 
                 prod.status = "Pending";
                 prod.prod_kind = "SINGLE";
@@ -4607,8 +4213,7 @@ namespace AMMS.Application.Services
                 ord.is_enough = true;
                 ord.production_id = prod.prod_id;
 
-                await _db.SaveChangesAsync(ct);
-                await tx.CommitAsync(ct);
+                await _productionExecutionRepo.SaveChangesAsync(txCt);
 
                 return new AutoCreatePendingProductionResultDto
                 {
@@ -4654,16 +4259,7 @@ namespace AMMS.Application.Services
     int orderId,
     CancellationToken ct)
         {
-            var item = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => new
-                {
-                    x.product_type_id,
-                    x.production_process
-                })
-                .FirstOrDefaultAsync(ct);
+            var item = await _productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct);
 
             var fromOrderItem = ParseProcessCodes(item?.production_process);
 
@@ -4680,14 +4276,7 @@ namespace AMMS.Application.Services
             if (item?.product_type_id == null || item.product_type_id.Value <= 0)
                 return "";
 
-            var fromMaster = await _db.product_type_processes
-                .AsNoTracking()
-                .Where(x =>
-                    x.product_type_id == item.product_type_id.Value &&
-                    (x.is_active ?? true))
-                .OrderBy(x => x.seq_num)
-                .Select(x => x.process_code)
-                .ToListAsync(ct);
+            var fromMaster = await _productionExecutionRepo.GetDefaultProcessCodesByProductTypeAsync(item.product_type_id.Value, ct);
 
             return string.Join(",",
                 fromMaster
@@ -4845,12 +4434,7 @@ namespace AMMS.Application.Services
                 return groupProd.sub_product_issue_file;
             }
 
-            var members = await _db.prod_orders
-                .Where(x =>
-                    x.prod_id == groupProd.prod_id &&
-                    x.status == "Active")
-                .OrderBy(x => x.order_id)
-                .ToListAsync(ct);
+            var members = await _productionExecutionRepo.GetActiveProdOrdersTrackingAsync(groupProd.prod_id, ct);
 
             if (members.Count == 0)
                 throw new InvalidOperationException("Production ghép chưa có order active.");
@@ -4862,20 +4446,14 @@ namespace AMMS.Application.Services
                 if (!member.single_prod_id.HasValue || member.single_prod_id.Value <= 0)
                     throw new InvalidOperationException($"ProdOrder order_id={member.order_id} thiếu single_prod_id.");
 
-                var singleProd = await _db.productions
-                    .FirstOrDefaultAsync(x => x.prod_id == member.single_prod_id.Value, ct)
+                var singleProd = await _productionExecutionRepo.GetProductionTrackedByIdAsync(member.single_prod_id.Value, ct)
                     ?? throw new InvalidOperationException(
                         $"Không tìm thấy single production. single_prod_id={member.single_prod_id}");
 
-                var ord = await _db.orders
-                    .FirstOrDefaultAsync(x => x.order_id == member.order_id, ct)
+                var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(member.order_id, ct)
                     ?? throw new InvalidOperationException($"Không tìm thấy order_id={member.order_id}");
 
-                var req = await _db.order_requests
-                    .AsNoTracking()
-                    .Where(x => x.order_id == member.order_id)
-                    .OrderByDescending(x => x.order_request_id)
-                    .FirstOrDefaultAsync(ct)
+                var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(member.order_id, ct)
                     ?? throw new InvalidOperationException($"Không tìm thấy order_request của order_id={member.order_id}");
 
                 var estimate = await LoadAcceptedEstimateOrThrowAsync(req, ct);
@@ -4956,7 +4534,7 @@ namespace AMMS.Application.Services
                 issueFileUrl,
                 ct);
 
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
             return issueFileUrl;
         }
@@ -4969,11 +4547,7 @@ namespace AMMS.Application.Services
             if (groupProdId <= 0 || string.IsNullOrWhiteSpace(issueFileUrl))
                 return;
 
-            var members = await _db.prod_orders
-                .Where(x =>
-                    x.prod_id == groupProdId &&
-                    x.status == "Active")
-                .ToListAsync(ct);
+            var members = await _productionExecutionRepo.GetActiveProdOrdersTrackingAsync(groupProdId, ct);
 
             if (members.Count == 0)
                 return;
@@ -4995,9 +4569,7 @@ namespace AMMS.Application.Services
              */
             if (singleProdIds.Count > 0)
             {
-                var singleProds = await _db.productions
-                    .Where(x => singleProdIds.Contains(x.prod_id))
-                    .ToListAsync(ct);
+                var singleProds = await _productionExecutionRepo.GetProductionsByIdsAsync(singleProdIds, ct);
 
                 foreach (var p in singleProds)
                 {
@@ -5010,13 +4582,7 @@ namespace AMMS.Application.Services
              */
             if (orderIds.Count > 0)
             {
-                var splitProds = await _db.productions
-                    .Where(x =>
-                        x.order_id.HasValue &&
-                        orderIds.Contains(x.order_id.Value) &&
-                        x.prod_kind == "SPLIT" &&
-                        x.status != "Cancelled")
-                    .ToListAsync(ct);
+                var splitProds = await _productionExecutionRepo.GetNonCancelledSplitProductionsByOrderIdsAsync(orderIds, ct);
 
                 foreach (var p in splitProds)
                 {
@@ -5060,15 +4626,10 @@ namespace AMMS.Application.Services
                 }
             }
 
-            var ord = await _db.orders
-                .FirstOrDefaultAsync(x => x.order_id == prod.order_id.Value, ct)
+            var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(prod.order_id.Value, ct)
                 ?? throw new InvalidOperationException($"Không tìm thấy order_id={prod.order_id.Value}");
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == ord.order_id)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct)
+            var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(ord.order_id, ct)
                 ?? throw new InvalidOperationException($"Không tìm thấy order_request của order_id={ord.order_id}");
 
             var estimate = await LoadAcceptedEstimateOrThrowAsync(req, ct);
@@ -5142,19 +4703,7 @@ namespace AMMS.Application.Services
             if (orderId <= 0)
                 return null;
 
-            return await (
-                from po in _db.prod_orders.AsNoTracking()
-                join gp in _db.productions.AsNoTracking()
-                    on po.prod_id equals gp.prod_id
-                where po.order_id == orderId
-                      && po.status == "Active"
-                      && gp.prod_kind == "GROUP"
-                      && gp.status != "Cancelled"
-                      && gp.sub_product_issue_file != null
-                      && gp.sub_product_issue_file != ""
-                orderby gp.prod_id descending
-                select gp.sub_product_issue_file
-            ).FirstOrDefaultAsync(ct);
+            return await _productionExecutionRepo.GetActiveGroupIssueFileByOrderIdAsync(orderId, ct);
         }
 
         private async Task<List<ProductionIssueLine>> IssueMaterialsForProductionOnScheduleAsync(
@@ -5181,13 +4730,7 @@ namespace AMMS.Application.Services
              * Nếu đã có stock_move OUT cho NVL/vật tư của production này,
              * chỉ build lại line từ stock_move cũ, không trừ kho nữa.
              */
-            var existed = await _db.stock_moves
-                .AsNoTracking()
-                .AnyAsync(x =>
-                    x.ref_doc == refDoc &&
-                    x.type == "OUT" &&
-                    x.material_id != null,
-                    ct);
+            var existed = await _productionExecutionRepo.ExistsOutboundStockMoveAsync(refDoc, ct);
 
             if (existed)
             {
@@ -5197,21 +4740,7 @@ namespace AMMS.Application.Services
                     ct);
             }
 
-            var orderItemIds = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == prod.order_id.Value)
-                .Select(x => x.item_id)
-                .ToListAsync(ct);
-
-            if (orderItemIds.Count == 0)
-                throw new InvalidOperationException($"Order {prod.order_id.Value} chưa có order_item.");
-
-            var boms = await _db.boms
-                .Where(x =>
-                    x.order_item_id.HasValue &&
-                    orderItemIds.Contains(x.order_item_id.Value))
-                .OrderBy(x => x.bom_id)
-                .ToListAsync(ct);
+            var boms = await _productionExecutionRepo.GetBomsTrackingByOrderIdAsync(prod.order_id.Value, ct);
 
             var lines = new List<ProductionIssueLine>();
 
@@ -5241,8 +4770,7 @@ namespace AMMS.Application.Services
                 if (qty <= 0)
                     continue;
 
-                var material = await _db.materials
-                    .FirstOrDefaultAsync(x => x.material_id == bom.material_id.Value, ct);
+                var material = await _productionExecutionRepo.GetMaterialByIdTrackingAsync(bom.material_id.Value, ct);
 
                 if (material == null)
                     throw new InvalidOperationException($"Không tìm thấy material_id={bom.material_id.Value}");
@@ -5258,7 +4786,7 @@ namespace AMMS.Application.Services
 
                 material.stock_qty = currentStock - qty;
 
-                await _db.stock_moves.AddAsync(new stock_move
+                await _productionExecutionRepo.AddStockMoveAsync(new stock_move
                 {
                     material_id = material.material_id,
                     sub_product_id = null,
@@ -5270,7 +4798,7 @@ namespace AMMS.Application.Services
                     note =
                         $"Xuất NVL/vật tư khi GM xác nhận lập lịch. " +
                         $"prod_id={prod.prod_id}, order_id={prod.order_id}, method={method}"
-                }, ct);
+                });
 
                 lines.Add(new ProductionIssueLine
                 {
@@ -5315,19 +4843,11 @@ namespace AMMS.Application.Services
              * Idempotent:
              * Nếu đã xuất BTP cho production này rồi thì không trừ lần nữa.
              */
-            var existed = await _db.stock_moves
-                .AsNoTracking()
-                .AnyAsync(x =>
-                    x.ref_doc == refDoc &&
-                    x.type == "OUT" &&
-                    x.sub_product_id == prod.sub_product_id.Value,
-                    ct);
+            var existed = await _productionExecutionRepo.ExistsOutboundSubProductStockMoveAsync(refDoc, prod.sub_product_id.Value, ct);
 
             if (existed)
             {
-                var subOld = await _db.sub_products
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.id == prod.sub_product_id.Value, ct);
+                var subOld = await _productionExecutionRepo.GetSubProductEntityByIdNoTrackingAsync(prod.sub_product_id.Value, ct);
 
                 return new ProductionIssueLine
                 {
@@ -5346,8 +4866,7 @@ namespace AMMS.Application.Services
                 };
             }
 
-            var sub = await _db.sub_products
-                .FirstOrDefaultAsync(x => x.id == prod.sub_product_id.Value, ct)
+            var sub = await _productionExecutionRepo.GetSubProductEntityByIdTrackingAsync(prod.sub_product_id.Value, ct)
                 ?? throw new InvalidOperationException($"Không tìm thấy sub_product_id={prod.sub_product_id.Value}");
 
             if (sub.is_active != true || sub.is_imported != true)
@@ -5362,7 +4881,7 @@ namespace AMMS.Application.Services
             sub.quantity -= prod.sub_product_used_qty;
             sub.updated_at = AppTime.NowVnUnspecified();
 
-            await _db.stock_moves.AddAsync(new stock_move
+            await _productionExecutionRepo.AddStockMoveAsync(new stock_move
             {
                 sub_product_id = sub.id,
                 material_id = null,
@@ -5374,7 +4893,7 @@ namespace AMMS.Application.Services
                 note =
                     $"Xuất bán thành phẩm khi GM xác nhận lập lịch. " +
                     $"prod_id={prod.prod_id}, order_id={ord.order_id}, sub_id={sub.id}, method={method}"
-            }, ct);
+            });
 
             return new ProductionIssueLine
             {
@@ -5398,19 +4917,13 @@ namespace AMMS.Application.Services
         {
             var result = new List<ProductionIssueLine>();
 
-            var moves = await _db.stock_moves
-                .AsNoTracking()
-                .Where(x => x.ref_doc == refDoc && x.type == "OUT")
-                .OrderBy(x => x.move_id)
-                .ToListAsync(ct);
+            var moves = await _productionExecutionRepo.GetOutboundStockMovesAsync(refDoc, ct);
 
             foreach (var move in moves)
             {
                 if (move.material_id.HasValue && move.material_id.Value > 0)
                 {
-                    var material = await _db.materials
-                        .AsNoTracking()
-                        .FirstOrDefaultAsync(x => x.material_id == move.material_id.Value, ct);
+                    var material = await _productionExecutionRepo.GetMaterialByIdNoTrackingAsync(move.material_id.Value, ct);
 
                     result.Add(new ProductionIssueLine
                     {
@@ -5431,9 +4944,7 @@ namespace AMMS.Application.Services
 
                 if (move.sub_product_id.HasValue && move.sub_product_id.Value > 0)
                 {
-                    var sub = await _db.sub_products
-                        .AsNoTracking()
-                        .FirstOrDefaultAsync(x => x.id == move.sub_product_id.Value, ct);
+                    var sub = await _productionExecutionRepo.GetSubProductEntityByIdNoTrackingAsync(move.sub_product_id.Value, ct);
 
                     result.Add(new ProductionIssueLine
                     {
@@ -5554,12 +5065,7 @@ namespace AMMS.Application.Services
             if (orderQty > 0)
                 return orderQty;
 
-            orderQty = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => x.quantity)
-                .FirstOrDefaultAsync(ct);
+            orderQty = (int)await _productionExecutionRepo.GetOrderItemQtyAsync(orderId, ct);
 
             if (orderQty <= 0)
                 throw new InvalidOperationException($"Order {orderId} có quantity không hợp lệ.");
@@ -5629,8 +5135,7 @@ namespace AMMS.Application.Services
     int prodId,
     CancellationToken ct = default)
         {
-            var prod = await _db.productions
-                .FirstOrDefaultAsync(x => x.prod_id == prodId, ct);
+            var prod = await _productionExecutionRepo.GetProductionTrackedByIdAsync(prodId, ct);
 
             if (prod == null)
                 return null;
@@ -5663,8 +5168,7 @@ namespace AMMS.Application.Services
 
                 if (prod.order_id.HasValue && prod.order_id.Value > 0)
                 {
-                    var ord = await _db.orders
-                        .FirstOrDefaultAsync(x => x.order_id == prod.order_id.Value, ct);
+                    var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(prod.order_id.Value, ct);
 
                     if (ord != null &&
                         !IsFinalOrderStatus(ord.status) &&
@@ -5674,9 +5178,7 @@ namespace AMMS.Application.Services
                         orderStatus = ord.status;
                     }
 
-                    var reqs = await _db.order_requests
-                        .Where(x => x.order_id == prod.order_id.Value)
-                        .ToListAsync(ct);
+                    var reqs = await _productionExecutionRepo.GetRequestsTrackingByOrderIdAsync(prod.order_id.Value, ct);
 
                     foreach (var req in reqs)
                     {
@@ -5688,7 +5190,7 @@ namespace AMMS.Application.Services
                     }
                 }
 
-                await _db.SaveChangesAsync(ct);
+                await _productionExecutionRepo.SaveChangesAsync(ct);
 
                 return new ForceSetProductionImportingByProdIdResponse
                 {
@@ -5736,9 +5238,7 @@ namespace AMMS.Application.Services
                 now,
                 ct);
 
-            var refreshedProd = await _db.productions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.prod_id == prod.prod_id, ct);
+            var refreshedProd = await _productionExecutionRepo.GetProductionWithTrackingByIdAsync(prod.prod_id, ct);
 
             var orderFullPathFinished = prod.order_id.HasValue &&
                                         await IsOrderFullPathFinishedForServiceAsync(
@@ -5767,16 +5267,7 @@ namespace AMMS.Application.Services
             int prodId,
             CancellationToken ct)
         {
-            var tasks = await _db.tasks
-                .AsNoTracking()
-                .Where(x => x.prod_id == prodId)
-                .Select(x => new
-                {
-                    x.task_id,
-                    x.status,
-                    x.end_time
-                })
-                .ToListAsync(ct);
+            var tasks = await _productionExecutionRepo.GetProductionTaskSummaryAsync(prodId, ct);
 
             if (tasks.Count == 0)
                 return false;
@@ -5793,11 +5284,7 @@ namespace AMMS.Application.Services
             if (!orderId.HasValue || orderId.Value <= 0)
                 return null;
 
-            return await _db.orders
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId.Value)
-                .Select(x => x.status)
-                .FirstOrDefaultAsync(ct);
+            return await _productionExecutionRepo.GetOrderStatusTextAsync(orderId.Value, ct);
         }
 
         private async Task<bool> IsOrderFullPathFinishedForServiceAsync(
@@ -5827,16 +5314,7 @@ namespace AMMS.Application.Services
             int orderId,
             CancellationToken ct)
         {
-            var item = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => new
-                {
-                    x.product_type_id,
-                    x.production_process
-                })
-                .FirstOrDefaultAsync(ct);
+            var item = await _productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct);
 
             var fromOrderItem = ParseProductionPathForService(item?.production_process);
 
@@ -5846,14 +5324,7 @@ namespace AMMS.Application.Services
             if (item?.product_type_id == null || item.product_type_id.Value <= 0)
                 return new List<string>();
 
-            var fromProductType = await _db.product_type_processes
-                .AsNoTracking()
-                .Where(x =>
-                    x.product_type_id == item.product_type_id.Value &&
-                    (x.is_active ?? true))
-                .OrderBy(x => x.seq_num)
-                .Select(x => x.process_code)
-                .ToListAsync(ct);
+            var fromProductType = await _productionExecutionRepo.GetDefaultProcessCodesByProductTypeAsync(item.product_type_id.Value, ct);
 
             return fromProductType
                 .Select(NormProductionStatusCode)
@@ -5876,31 +5347,7 @@ namespace AMMS.Application.Services
             /*
              * Direct task SINGLE/SPLIT.
              */
-            var directFinished = await (
-                from t in _db.tasks.AsNoTracking()
-
-                join p in _db.productions.AsNoTracking()
-                    on t.prod_id equals p.prod_id
-
-                join pp0 in _db.product_type_processes.AsNoTracking()
-                    on t.process_id equals pp0.process_id into ppj
-                from pp in ppj.DefaultIfEmpty()
-
-                where p.order_id == orderId
-                      && p.status != "Cancelled"
-                      && pp != null
-                      && pp.process_code != null
-                      && pp.process_code.Trim().ToUpper() == code
-                      && (
-                            t.end_time != null ||
-                            (
-                                t.status != null &&
-                                t.status.Trim().ToUpper() == "FINISHED"
-                            )
-                         )
-
-                select t.task_id
-            ).AnyAsync(ct);
+            var directFinished = await _productionExecutionRepo.IsOrderProcessFinishedByDirectTaskAsync(orderId, code, ct);
 
             if (directFinished)
                 return true;
@@ -5908,35 +5355,7 @@ namespace AMMS.Application.Services
             /*
              * GROUP task finished + có task_qtys phân bổ cho order.
              */
-            var groupFinished = await (
-                from link in _db.task_links.AsNoTracking()
-
-                join gt in _db.tasks.AsNoTracking()
-                    on link.group_task_id equals gt.task_id
-
-                where link.order_id == orderId
-                      && link.process_code != null
-                      && link.process_code.Trim().ToUpper() == code
-                      && (
-                            link.status == null ||
-                            link.status.Trim().ToUpper() != "CANCELLED"
-                         )
-                      && (
-                            gt.end_time != null ||
-                            (
-                                gt.status != null &&
-                                gt.status.Trim().ToUpper() == "FINISHED"
-                            )
-                         )
-                      && _db.task_qtys.AsNoTracking().Any(q =>
-                            q.group_task_id == link.group_task_id &&
-                            q.order_id == orderId &&
-                            q.process_code != null &&
-                            q.process_code.Trim().ToUpper() == code &&
-                            q.qty_good > 0)
-
-                select link.id
-            ).AnyAsync(ct);
+            var groupFinished = await _productionExecutionRepo.IsOrderProcessFinishedByGroupTaskAsync(orderId, code, ct);
 
             if (groupFinished)
                 return true;
@@ -5960,47 +5379,21 @@ namespace AMMS.Application.Services
         {
             var code = NormProductionStatusCode(processCode);
 
-            var subProductions = await _db.productions
-                .AsNoTracking()
-                .Where(x =>
-                    x.order_id == orderId &&
-                    x.sub_product_id.HasValue &&
-                    x.sub_product_id.Value > 0 &&
-                    (
-                        x.prod_method == "SUB" ||
-                        x.prod_method == "BOTH"
-                    ) &&
-                    x.status != "Cancelled")
-                .Select(x => new
-                {
-                    x.prod_id,
-                    sub_id = x.sub_product_id!.Value
-                })
-                .ToListAsync(ct);
+            var subProductions = await _productionExecutionRepo.GetSubProductionsWithSubIdByOrderIdAsync(orderId, ct);
 
             if (subProductions.Count == 0)
                 return false;
 
             foreach (var prod in subProductions)
             {
-                var subProcess = await _db.sub_products
-                    .AsNoTracking()
-                    .Where(x => x.id == prod.sub_id)
-                    .Select(x => x.product_process)
-                    .FirstOrDefaultAsync(ct);
+                var subProcess = await _productionExecutionRepo.GetSubProductProcessByIdAsync(prod.sub_id, ct);
 
                 var subCodes = ParseProductionPathForService(subProcess);
 
                 if (!subCodes.Contains(code, StringComparer.OrdinalIgnoreCase))
                     continue;
 
-                var hasIssued = await _db.stock_moves
-                    .AsNoTracking()
-                    .AnyAsync(x =>
-                        x.ref_doc == $"PROD-BTP-ISSUE-{prod.prod_id}" &&
-                        x.type == "OUT" &&
-                        x.sub_product_id == prod.sub_id,
-                        ct);
+                var hasIssued = await _productionExecutionRepo.ExistsSubProductIssueAsync(prod.prod_id, prod.sub_id, ct);
 
                 if (hasIssued)
                     return true;
@@ -6258,31 +5651,12 @@ namespace AMMS.Application.Services
             if (orderId <= 0)
                 throw new InvalidOperationException("order_id không hợp lệ.");
 
-            var ord = await _db.orders
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .Select(x => new
-                {
-                    x.order_id,
-                    x.code,
-                    x.quote_id
-                })
-                .FirstOrDefaultAsync(ct);
+            var ord = await _productionExecutionRepo.GetOrderContractBaseAsync(orderId, ct);
 
             if (ord == null)
                 return null;
 
-            var requestRows = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.order_request_id)
-                .Select(x => new
-                {
-                    x.order_request_id,
-                    x.quote_id,
-                    x.accepted_estimate_id
-                })
-                .ToListAsync(ct);
+            var requestRows = await _productionExecutionRepo.GetRequestContractRowsAsync(orderId, ct);
 
             var requestIds = requestRows
                 .Select(x => x.order_request_id)
@@ -6313,14 +5687,7 @@ namespace AMMS.Application.Services
             var quoteEstimateIds = new List<int>();
 
             if (quoteIds.Count > 0)
-            {
-                quoteEstimateIds = await _db.quotes
-                    .AsNoTracking()
-                    .Where(x => quoteIds.Contains(x.quote_id))
-                    .Select(x => x.estimate_id)
-                    .Distinct()
-                    .ToListAsync(ct);
-            }
+                quoteEstimateIds = await _productionExecutionRepo.GetEstimateIdsByQuoteIdsAsync(quoteIds, ct);
 
             var priorityEstimateIds = acceptedEstimateIds
                 .Concat(quoteEstimateIds)
@@ -6328,21 +5695,7 @@ namespace AMMS.Application.Services
                 .Distinct()
                 .ToList();
 
-            var estimates = await _db.cost_estimates
-                .AsNoTracking()
-                .Where(x =>
-                    requestIds.Contains(x.order_request_id) ||
-                    priorityEstimateIds.Contains(x.estimate_id))
-                .Select(x => new
-                {
-                    x.estimate_id,
-                    x.order_request_id,
-                    x.is_active,
-                    x.created_at,
-                    x.consultant_contract_path,
-                    x.customer_signed_contract_path
-                })
-                .ToListAsync(ct);
+            var estimates = await _productionExecutionRepo.GetContractEstimateRowsAsync(requestIds, priorityEstimateIds, ct);
 
             var candidates = estimates
                 .GroupBy(x => x.estimate_id)
@@ -6360,7 +5713,7 @@ namespace AMMS.Application.Services
                         estimate_id = x.estimate_id,
                         order_request_id = x.order_request_id,
                         is_active = x.is_active,
-                        created_at = x.created_at,
+                        created_at = x.created_at ?? default,
 
                         consultant_contract_path = consultantPath,
                         customer_signed_contract_path = customerPath,
@@ -6489,16 +5842,7 @@ namespace AMMS.Application.Services
             int orderId,
             CancellationToken ct)
         {
-            var item = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => new
-                {
-                    x.product_type_id,
-                    x.production_process
-                })
-                .FirstOrDefaultAsync(ct);
+            var item = await _productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct);
 
             var fromOrderItem = ParseSubRouteCsv(item?.production_process);
 
@@ -6508,22 +5852,14 @@ namespace AMMS.Application.Services
             if (item?.product_type_id == null || item.product_type_id.Value <= 0)
                 return new List<string>();
 
-            return await _db.product_type_processes
-                .AsNoTracking()
-                .Where(x =>
-                    x.product_type_id == item.product_type_id.Value &&
-                    (x.is_active ?? true))
-                .OrderBy(x => x.seq_num)
-                .Select(x => x.process_code)
-                .ToListAsync(ct)
-                .ContinueWith(t =>
-                    t.Result
-                        .Select(NormSubRouteCode)
-                        .Where(x => !string.IsNullOrWhiteSpace(x))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .OrderBy(FullRouteIndexForSubAutoFinish)
-                        .ToList(),
-                    ct);
+            var fromMaster = await _productionExecutionRepo.GetDefaultProcessCodesByProductTypeAsync(item.product_type_id.Value, ct);
+
+            return fromMaster
+                .Select(NormSubRouteCode)
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(FullRouteIndexForSubAutoFinish)
+                .ToList();
         }
 
         private async Task<List<string>> ResolveSubProductRouteCodesForSubAutoFinishAsync(
@@ -6533,11 +5869,7 @@ namespace AMMS.Application.Services
             if (subProductId <= 0)
                 return new List<string>();
 
-            var csv = await _db.sub_products
-                .AsNoTracking()
-                .Where(x => x.id == subProductId)
-                .Select(x => x.product_process)
-                .FirstOrDefaultAsync(ct);
+            var csv = await _productionExecutionRepo.GetSubProductProcessByIdAsync(subProductId, ct);
 
             return ParseSubRouteCsv(csv);
         }
@@ -6600,12 +5932,7 @@ namespace AMMS.Application.Services
 
             if (prod.order_id.HasValue)
             {
-                var orderQty = await _db.order_items
-                    .AsNoTracking()
-                    .Where(x => x.order_id == prod.order_id.Value)
-                    .OrderBy(x => x.item_id)
-                    .Select(x => (int?)x.quantity)
-                    .FirstOrDefaultAsync(ct);
+                var orderQty = (int?)await _productionExecutionRepo.GetOrderItemQtyAsync(prod.order_id.Value, ct);
 
                 if (orderQty.HasValue && orderQty.Value > 0)
                     return orderQty.Value;
@@ -6625,24 +5952,14 @@ namespace AMMS.Application.Services
              * Nếu task đã được scan thật thì không được overwrite.
              * Chỉ auto mark task chưa có log thật.
              */
-            return await _db.task_logs
-                .AsNoTracking()
-                .AnyAsync(x =>
-                    x.task_id == taskId &&
-                    x.action_type == "Finished" &&
-                    (
-                        x.scanned_code == null ||
-                        !x.scanned_code.StartsWith("SUB_PRODUCT-")
-                    ),
-                    ct);
+            return await _productionExecutionRepo.HasRealFinishLogAsync(taskId, ct);
         }
 
         private async Task<int> ApplySubSingleCoveredTasksFromSubProductAsync(
             int prodId,
             CancellationToken ct)
         {
-            var prod = await _db.productions
-                .FirstOrDefaultAsync(x => x.prod_id == prodId, ct);
+            var prod = await _productionExecutionRepo.GetProductionTrackedByIdAsync(prodId, ct);
 
             if (prod == null)
                 return 0;
@@ -6656,11 +5973,7 @@ namespace AMMS.Application.Services
             if (!prod.sub_product_id.HasValue || prod.sub_product_id.Value <= 0)
                 return 0;
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == prod.order_id.Value)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct);
+            var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(prod.order_id.Value, ct);
 
             var orderRoute = await ResolveOrderRouteCodesForSubAutoFinishAsync(
                 prod.order_id.Value,
@@ -6677,12 +5990,7 @@ namespace AMMS.Application.Services
             if (coveredCodes.Count == 0)
                 return 0;
 
-            var tasks = await _db.tasks
-                .Include(x => x.process)
-                .Where(x => x.prod_id == prod.prod_id)
-                .OrderBy(x => x.seq_num)
-                .ThenBy(x => x.task_id)
-                .ToListAsync(ct);
+            var tasks = await _productionExecutionRepo.GetTasksWithProcessTrackingByProdIdAsync(prod.prod_id, ct);
 
             if (tasks.Count == 0)
                 return 0;
@@ -6740,17 +6048,11 @@ namespace AMMS.Application.Services
                 t.is_taken_sub_product = true;
                 t.reason = "Công đoạn đã được cover bởi bán thành phẩm trong kho";
 
-                var hasSubLog = await _db.task_logs
-                    .AnyAsync(x =>
-                        x.task_id == t.task_id &&
-                        x.action_type == "Finished" &&
-                        x.scanned_code != null &&
-                        x.scanned_code.StartsWith("SUB_PRODUCT-"),
-                        ct);
+                var hasSubLog = await _productionExecutionRepo.HasSubProductAutoLogAsync(t.task_id, ct);
 
                 if (!hasSubLog)
                 {
-                    await _db.task_logs.AddAsync(new task_log
+                    await _productionExecutionRepo.AddTaskLogAsync(new task_log
                     {
                         task_id = t.task_id,
                         scanned_code = $"SUB_PRODUCT-{prod.sub_product_id}-{t.task_id}",
@@ -6765,7 +6067,7 @@ namespace AMMS.Application.Services
                         reference_input_json = null,
                         output_json = null,
                         material_usage_json = null
-                    }, ct);
+                    });
                 }
 
                 changed++;
@@ -6913,38 +6215,15 @@ namespace AMMS.Application.Services
             var req = orderReq;
 
             if (req == null)
-            {
-                req = await _db.order_requests
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderByDescending(x => x.order_request_id)
-                    .FirstOrDefaultAsync(ct);
-            }
+                req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, ct);
 
             if (req == null)
                 return null;
 
-            cost_estimate? estimate = null;
-
-            if (req.accepted_estimate_id.HasValue &&
-                req.accepted_estimate_id.Value > 0)
-            {
-                estimate = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x =>
-                        x.estimate_id == req.accepted_estimate_id.Value &&
-                        x.order_request_id == req.order_request_id,
-                        ct);
-            }
-
-            estimate ??= await _db.cost_estimates
-                .AsNoTracking()
-                .Where(x => x.order_request_id == req.order_request_id)
-                .OrderByDescending(x => x.is_active)
-                .ThenByDescending(x => x.estimate_id)
-                .FirstOrDefaultAsync(ct);
-
-            return estimate;
+            return await _productionExecutionRepo.GetAcceptedOrLatestEstimateByRequestAsync(
+                req.order_request_id,
+                req.accepted_estimate_id,
+                ct);
         }
     }
 }

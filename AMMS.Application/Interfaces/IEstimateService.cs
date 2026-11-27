@@ -1,7 +1,6 @@
 ﻿using AMMS.Infrastructure.Entities;
 using AMMS.Shared.DTOs.Email;
 using AMMS.Shared.DTOs.Estimates;
-using AMMS.Shared.DTOs.Estimates.AMMS.Shared.DTOs.Estimates;
 using AMMS.Shared.DTOs.Requests;
 using System;
 using System.Collections.Generic;

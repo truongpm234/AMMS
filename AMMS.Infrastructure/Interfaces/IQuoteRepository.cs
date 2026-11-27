@@ -14,6 +14,11 @@ namespace AMMS.Infrastructure.Interfaces
         Task<quote?> GetByIdAsync(int id);
         Task SaveChangesAsync();
         Task<QuoteEmailComparePreviewResponse> BuildPreviewAsync(int requestId, CancellationToken ct = default);
+
+        // ---- quote helpers (DealService) ----
+        Task<quote?> GetByIdForRequestAndEstimateAsync(int quoteId, int orderRequestId, int estimateId, CancellationToken ct = default);
+        Task<quote?> GetLatestForRequestAndEstimateAsync(int orderRequestId, int estimateId, CancellationToken ct = default);
+        Task<bool> SaveChangesAsync(CancellationToken ct = default);
     }
 }
 

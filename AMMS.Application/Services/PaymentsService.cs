@@ -22,7 +22,6 @@ namespace AMMS.Application.Services
 {
     public class PaymentsService : IPaymentsService
     {
-        private readonly AppDbContext _db;
         private readonly IRequestService _requestService;
         private readonly IDealService _dealService;
         private readonly IPaymentRepository _paymentRepo;
@@ -33,7 +32,6 @@ namespace AMMS.Application.Services
         private readonly ICloudinaryFileStorageService _cloudinaryStorage;
         private readonly IPayOsService _payOs;
         public PaymentsService(
-            AppDbContext db,
             IRequestService requestService,
             IDealService dealService,
             IPaymentRepository paymentRepo,
@@ -41,7 +39,6 @@ namespace AMMS.Application.Services
             IWebHostEnvironment env, IBaseConfigRepository baseconfigRepo, 
             ICloudinaryFileStorageService cloudinaryStorage, IPayOsService payOs)
         {
-            _db = db;
             _requestService = requestService;
             _dealService = dealService;
             _paymentRepo = paymentRepo;
@@ -119,6 +116,7 @@ namespace AMMS.Application.Services
 
             if (string.Equals(paymentType, "Remaining", StringComparison.OrdinalIgnoreCase))
             {
+
                 return await ProcessRemainingPaidAsync(
                     orderCode,
                     amount,
@@ -160,6 +158,12 @@ namespace AMMS.Application.Services
             return (true, "");
         }
 
+        private sealed record DepositPaidOutcome(
+            bool ok,
+            string message,
+            bool shouldSendPaidEmail,
+            decimal? paidAmount);
+
         private async Task<(bool ok, string message)> ProcessDepositPaidAsync(
     int orderRequestId,
     long orderCode,
@@ -171,24 +175,18 @@ namespace AMMS.Application.Services
     int? quoteIdFromQuery,
     CancellationToken ct)
         {
-            var strategy = _db.Database.CreateExecutionStrategy();
+            var now = AppTime.NowVnUnspecified();
 
-            return await strategy.ExecuteAsync(async () =>
+            var outcome = await _paymentRepo.ExecuteInTransactionAsync<DepositPaidOutcome>(async txCt =>
             {
-                await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                var req = await _db.order_requests
-                    .FirstOrDefaultAsync(x => x.order_request_id == orderRequestId, ct);
+                var req = await _paymentRepo.GetRequestForPaymentAsync(orderRequestId, txCt);
 
                 if (req == null)
-                    return (false, $"order_request_id={orderRequestId} not found");
-
-                var now = AppTime.NowVnUnspecified();
+                    return (new DepositPaidOutcome(false, $"order_request_id={orderRequestId} not found", false, null), true);
 
                 if (string.Equals(req.process_status, "Rejected", StringComparison.OrdinalIgnoreCase))
                 {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Request has been rejected. Cannot finalize payment.");
+                    return (new DepositPaidOutcome(false, "Request has been rejected. Cannot finalize payment.", false, null), true);
                 }
 
                 var alreadyLightAccepted =
@@ -201,22 +199,17 @@ namespace AMMS.Application.Services
                     var validation = ValidateQuotePaymentWindow(req, now);
                     if (!validation.ok)
                     {
-                        await tx.RollbackAsync(ct);
-                        return (false, validation.message);
+                        return (new DepositPaidOutcome(false, validation.message, false, null), true);
                     }
                 }
 
-                var paymentBefore = await _db.payments
-                    .FirstOrDefaultAsync(p => p.provider == "PAYOS" && p.order_code == orderCode, ct);
+                var paymentBefore = await _paymentRepo.GetPayOsPaymentByOrderCodeAsync(orderCode, txCt);
+
 
                 var shouldSendPaidEmail = paymentBefore == null ||
                                           !string.Equals(paymentBefore.status, "PAID", StringComparison.OrdinalIgnoreCase);
 
-                var currentPayment = await _db.payments
-                    .AsNoTracking()
-                    .Where(p => p.provider == "PAYOS" && p.order_code == orderCode)
-                    .OrderByDescending(p => p.payment_id)
-                    .FirstOrDefaultAsync(ct);
+                var currentPayment = await _paymentRepo.GetLatestPayOsPaymentByOrderCodeAsync(orderCode, txCt);
 
                 var resolvedEstimateId =
                     (currentPayment?.estimate_id).GetValueOrDefault() > 0
@@ -225,8 +218,7 @@ namespace AMMS.Application.Services
 
                 if (resolvedEstimateId <= 0)
                 {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Cannot resolve estimate_id for this payment/order_code");
+                    return (new DepositPaidOutcome(false, "Cannot resolve estimate_id for this payment/order_code", shouldSendPaidEmail, null), true);
                 }
 
                 var resolvedQuoteId =
@@ -236,22 +228,20 @@ namespace AMMS.Application.Services
 
                 if (resolvedQuoteId <= 0)
                 {
-                    resolvedQuoteId = await _db.quotes
-                        .AsNoTracking()
-                        .Where(x => x.order_request_id == orderRequestId && x.estimate_id == resolvedEstimateId)
-                        .OrderByDescending(x => x.quote_id)
-                        .Select(x => (int?)x.quote_id)
-                        .FirstOrDefaultAsync(ct) ?? 0;
+                    resolvedQuoteId = await _paymentRepo.GetQuoteIdByRequestAndEstimateAsync(
+                        orderRequestId,
+                        resolvedEstimateId,
+                        txCt) ?? 0;
                 }
 
-                var est = await _db.cost_estimates
-                    .FirstOrDefaultAsync(x => x.estimate_id == resolvedEstimateId
-                                           && x.order_request_id == orderRequestId, ct);
+                var est = await _paymentRepo.GetEstimateWithTrackingForPaymentAsync(
+                    resolvedEstimateId,
+                    orderRequestId,
+                    txCt);
 
                 if (est == null)
                 {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Cost estimate not found for paid payment");
+                    return (new DepositPaidOutcome(false, "Cost estimate not found for paid payment", shouldSendPaidEmail, null), true);
                 }
 
                 var wasAccepted =
@@ -266,14 +256,13 @@ namespace AMMS.Application.Services
                     req.accepted_estimate_id = resolvedEstimateId;
                 else if (req.accepted_estimate_id != resolvedEstimateId)
                 {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Request already accepted with a different estimate.");
+                    return (new DepositPaidOutcome(false, "Request already accepted with a different estimate.", shouldSendPaidEmail, null), true);
                 }
 
                 if (resolvedQuoteId > 0)
                     req.quote_id = resolvedQuoteId;
 
-                await _db.SaveChangesAsync(ct);
+                await _paymentRepo.SaveChangesAsync(ct);
 
                 decimal actualDepositAmount = (currentPayment?.amount).GetValueOrDefault() > 0 ? currentPayment!.amount : PaymentAmountHelper.GetDepositAmount(est);
 
@@ -287,37 +276,25 @@ namespace AMMS.Application.Services
                     estimateIdFromQuery: resolvedEstimateId,
                     quoteIdFromQuery: resolvedQuoteId > 0 ? resolvedQuoteId : null,
                     paymentType: "Deposit",
-                    ct: ct);
+                    ct: txCt);
 
-                var paidPayment = await _db.payments
-                    .Where(p => p.provider == "PAYOS" && p.order_code == orderCode)
-                    .OrderByDescending(p => p.payment_id)
-                    .FirstOrDefaultAsync(ct);
+                var paidPayment = await _paymentRepo.GetLatestPayOsPaymentForUpdateAsync(orderCode, txCt);
 
                 if (paidPayment == null)
                 {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Payment row not found");
+                    return (new DepositPaidOutcome(false, "Payment row not found", shouldSendPaidEmail, null), true);
                 }
 
                 if (!string.Equals(paidPayment.status, "PAID", StringComparison.OrdinalIgnoreCase))
                 {
-                    await tx.RollbackAsync(ct);
-                    return (false, $"Payment status was not updated to PAID. Current status = {paidPayment.status}");
+                    return (new DepositPaidOutcome(false, $"Payment status was not updated to PAID. Current status = {paidPayment.status}", shouldSendPaidEmail, null), true);
                 }
 
-                await _db.cost_estimates
-                    .Where(x => x.order_request_id == orderRequestId)
-                    .ExecuteUpdateAsync(setters => setters
-                        .SetProperty(x => x.is_active, x => x.estimate_id == resolvedEstimateId), ct);
+                await _paymentRepo.ResetOtherEstimatesActiveAsync(orderRequestId, resolvedEstimateId, txCt);
 
                 if (resolvedQuoteId > 0)
                 {
-                    await _db.quotes
-                        .Where(x => x.order_request_id == orderRequestId)
-                        .ExecuteUpdateAsync(setters => setters
-                            .SetProperty(x => x.status,
-                                x => x.quote_id == resolvedQuoteId ? "Accepted" : "Rejected"), ct);
+                    await _paymentRepo.UpdateQuoteStatusesForRequestAsync(orderRequestId, resolvedQuoteId, txCt);
                 }
 
                 if (!req.order_id.HasValue)
@@ -325,8 +302,7 @@ namespace AMMS.Application.Services
                     var convert = await _requestService.ConvertToOrderInCurrentTransactionAsync(orderRequestId);
                     if (!convert.Success || !convert.OrderId.HasValue)
                     {
-                        await tx.RollbackAsync(ct);
-                        return (false, convert.Message ?? "Convert to order failed");
+                        return (new DepositPaidOutcome(false, convert.Message ?? "Convert to order failed", shouldSendPaidEmail, null), true);
                     }
 
                     req.order_id = convert.OrderId.Value;
@@ -334,11 +310,10 @@ namespace AMMS.Application.Services
 
                 if (req.order_id.HasValue)
                 {
-                    var ord = await _db.orders.FirstOrDefaultAsync(x => x.order_id == req.order_id.Value, ct);
+                    var ord = await _paymentRepo.GetOrderForPaymentAsync(req.order_id.Value, txCt);
                     if (ord == null)
                     {
-                        await tx.RollbackAsync(ct);
-                        return (false, "Order not found");
+                        return (new DepositPaidOutcome(false, "Order not found", shouldSendPaidEmail, null), true);
                     }
 
                     ord.payment_status = "Deposited";
@@ -350,34 +325,38 @@ namespace AMMS.Application.Services
                     }
                 }
 
-                await _db.SaveChangesAsync(ct);
+                await _paymentRepo.SaveChangesAsync(ct);
 
-                await tx.CommitAsync(ct);
-
-                await TryGenerateAndPersistReceiptAsync(
-                    orderCode,
-                    PaymentTypes.Deposit,
-                    ct,
-                    payosRawJson: rawJson,
-                    forceGenerateWhenPayOsPaid: PayOsRawIndicatesPaid(rawJson));
-
-                if (shouldSendPaidEmail)
-                {
-                    try
-                    {
-                        await _dealService.NotifyConsultantPaidAsync(orderRequestId, paidPayment.amount, now);
-                        await _dealService.NotifyCustomerPaidAsync(orderRequestId, paidPayment.amount, now);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex,
-                            "Send paid email failed. RequestId={RequestId}, OrderCode={OrderCode}",
-                            orderRequestId, orderCode);
-                    }
-                }
-
-                return (true, "Deposit payment recorded successfully. Request is Accepted.");
+                return (new DepositPaidOutcome(true, "Deposit payment recorded successfully. Request is Accepted.", shouldSendPaidEmail, paidPayment.amount), false);
             });
+
+            if (!outcome.ok)
+                return (outcome.ok, outcome.message);
+
+            await TryGenerateAndPersistReceiptAsync(
+                orderCode,
+                PaymentTypes.Deposit,
+                ct,
+                payosRawJson: rawJson,
+                forceGenerateWhenPayOsPaid: PayOsRawIndicatesPaid(rawJson));
+
+            if (outcome.shouldSendPaidEmail)
+            {
+                try
+                {
+                    var paidAmount = outcome.paidAmount ?? 0m;
+                    await _dealService.NotifyConsultantPaidAsync(orderRequestId, paidAmount, now);
+                    await _dealService.NotifyCustomerPaidAsync(orderRequestId, paidAmount, now);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex,
+                        "Send paid email failed. RequestId={RequestId}, OrderCode={OrderCode}",
+                        orderRequestId, orderCode);
+                }
+            }
+
+            return (outcome.ok, outcome.message);
         }
 
         private async Task<cost_estimate?> ResolveEstimateForPaymentAsync(
@@ -387,9 +366,10 @@ namespace AMMS.Application.Services
         {
             if (estimateId.HasValue && estimateId.Value > 0)
             {
-                var byPaymentEstimate = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.estimate_id == estimateId.Value, ct);
+                var byPaymentEstimate = await _paymentRepo.GetEstimateForPaymentAsync(
+                    estimateId.Value,
+                    req.order_request_id,
+                    ct);
 
                 if (byPaymentEstimate != null)
                     return byPaymentEstimate;
@@ -397,21 +377,23 @@ namespace AMMS.Application.Services
 
             if (req.accepted_estimate_id.HasValue && req.accepted_estimate_id.Value > 0)
             {
-                var accepted = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.estimate_id == req.accepted_estimate_id.Value, ct);
+                var accepted = await _paymentRepo.GetEstimateForPaymentAsync(
+                    req.accepted_estimate_id.Value,
+                    req.order_request_id,
+                    ct);
 
                 if (accepted != null)
                     return accepted;
             }
 
-            return await _db.cost_estimates
-                .AsNoTracking()
-                .Where(x => x.order_request_id == req.order_request_id)
-                .OrderByDescending(x => x.is_active)
-                .ThenByDescending(x => x.estimate_id)
-                .FirstOrDefaultAsync(ct);
+            return await _paymentRepo.GetLatestEstimateForPaymentAsync(req.order_request_id, ct);
         }
+
+        private sealed record RemainingPaidOutcome(
+            bool ok,
+            string message,
+            int? orderId,
+            decimal amount);
 
         private async Task<(bool ok, string message)> ProcessRemainingPaidAsync(
     long orderCode,
@@ -421,56 +403,33 @@ namespace AMMS.Application.Services
     string rawJson,
     CancellationToken ct)
         {
-            var strategy = _db.Database.CreateExecutionStrategy();
 
-            return await strategy.ExecuteAsync(async () =>
+            var now = AppTime.NowVnUnspecified();
+
+            var outcome = await _paymentRepo.ExecuteInTransactionAsync(async txCt =>
             {
-                await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                var existing = await _db.payments
-                    .FirstOrDefaultAsync(p => p.provider == "PAYOS" && p.order_code == orderCode, ct);
+                var existing = await _paymentRepo.GetPayOsPaymentByOrderCodeAsync(orderCode, txCt);
 
                 if (existing == null)
-                {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Remaining payment row not found");
-                }
+                    return (new RemainingPaidOutcome(false, "Remaining payment row not found", null, 0m), true);
 
-                var now = AppTime.NowVnUnspecified();
-
-                var req = await _requestService.GetRequestForUpdateAsync(existing.order_request_id, ct);
+                var req = await _requestService.GetRequestForUpdateAsync(existing.order_request_id, txCt);
                 if (req == null)
-                {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Order request not found for remaining payment");
-                }
+                    return (new RemainingPaidOutcome(false, "Order request not found for remaining payment", null, 0m), true);
 
                 if (!req.order_id.HasValue)
-                {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Order has not been created for remaining payment");
-                }
+                    return (new RemainingPaidOutcome(false, "Order has not been created for remaining payment", null, 0m), true);
 
-                var est = await ResolveEstimateForPaymentAsync(req, existing.estimate_id, ct);
+                var est = await ResolveEstimateForPaymentAsync(req, existing.estimate_id, txCt);
                 if (est == null)
-                {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Accepted estimate not found for remaining payment");
-                }
+                    return (new RemainingPaidOutcome(false, "Accepted estimate not found for remaining payment", null, 0m), true);
 
-                var ord = await _db.orders
-                    .FirstOrDefaultAsync(x => x.order_id == req.order_id.Value, ct);
+                var ord = await _paymentRepo.GetOrderForPaymentAsync(req.order_id.Value, txCt);
 
                 if (ord == null)
-                {
-                    await tx.RollbackAsync(ct);
-                    return (false, "Order not found for remaining payment");
-                }
+                    return (new RemainingPaidOutcome(false, "Order not found for remaining payment", null, 0m), true);
 
-                var prod = await _db.productions
-                    .Where(x => x.order_id == ord.order_id)
-                    .OrderByDescending(x => x.prod_id)
-                    .FirstOrDefaultAsync(ct);
+                var prod = await _paymentRepo.GetLatestProductionForPaymentAsync(ord.order_id, txCt);
 
                 var actualRemainingAmount = existing.amount > 0
                     ? existing.amount
@@ -500,35 +459,39 @@ namespace AMMS.Application.Services
                 if (!string.IsNullOrWhiteSpace(rawJson))
                     existing.payos_raw = rawJson;
 
-                await _db.SaveChangesAsync(ct);
-                await tx.CommitAsync(ct);
+                await _paymentRepo.SaveChangesAsync(ct);
 
-                await TryGenerateAndPersistReceiptAsync(
-                    orderCode,
-                    PaymentTypes.Remaining,
-                    ct,
-                    payosRawJson: rawJson,
-                    forceGenerateWhenPayOsPaid: PayOsRawIndicatesPaid(rawJson));
-
-                try
-                {
-                    await _dealService.NotifyRemainingPaidAsync(
-                        ord.order_id,
-                        actualRemainingAmount,
-                        now,
-                        ct);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(
-                        ex,
-                        "Notify remaining paid failed. OrderId={OrderId}, OrderCode={OrderCode}",
-                        ord.order_id,
-                        orderCode);
-                }
-
-                return (true, $"Remaining payment recorded successfully: order_id={ord.order_id}");
+                return (new RemainingPaidOutcome(true, $"Remaining payment recorded successfully: order_id={ord.order_id}", ord.order_id, actualRemainingAmount), false);
             });
+
+            if (!outcome.ok)
+                return (outcome.ok, outcome.message);
+
+            await TryGenerateAndPersistReceiptAsync(
+                orderCode,
+                PaymentTypes.Remaining,
+                ct,
+                payosRawJson: rawJson,
+                forceGenerateWhenPayOsPaid: PayOsRawIndicatesPaid(rawJson));
+
+            try
+            {
+                await _dealService.NotifyRemainingPaidAsync(
+                    outcome.orderId!.Value,
+                    outcome.amount,
+                    now,
+                    ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Notify remaining paid failed. OrderId={OrderId}, OrderCode={OrderCode}",
+                    outcome.orderId,
+                    orderCode);
+            }
+
+            return (outcome.ok, outcome.message);
         }
 
         private async Task UpsertPaidPaymentRowAsync(
@@ -545,8 +508,7 @@ namespace AMMS.Application.Services
         {
             var now = AppTime.NowVnUnspecified();
 
-            var existing = await _db.payments
-                .FirstOrDefaultAsync(p => p.provider == "PAYOS" && p.order_code == orderCode, ct);
+            var existing = await _paymentRepo.GetPayOsPaymentTrackedByOrderCodeAsync(orderCode, ct);
 
             if (existing != null)
             {
@@ -580,7 +542,7 @@ namespace AMMS.Application.Services
 
                 existing.updated_at = now;
 
-                await _db.SaveChangesAsync(ct);
+                await _paymentRepo.SaveChangesAsync(ct);
                 return;
             }
 
@@ -607,8 +569,8 @@ namespace AMMS.Application.Services
                 updated_at = now
             };
 
-            await _db.payments.AddAsync(newPayment, ct);
-            await _db.SaveChangesAsync(ct);
+            await _paymentRepo.AddAsync(newPayment, ct);
+            await _paymentRepo.SaveChangesAsync(ct);
         }
 
         public async Task<PaymentReceiptResponseDto?> GetReceiptByOrderCodeAsync(long orderCode, CancellationToken ct = default)
@@ -642,9 +604,7 @@ namespace AMMS.Application.Services
             if (receiptStatus.amount.HasValue && receiptStatus.amount.Value > 0)
                 payment.amount = receiptStatus.amount.Value;
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_request_id == payment.order_request_id, ct);
+            var req = await _paymentRepo.GetRequestWithTrackingForPaymentAsync(payment.order_request_id, ct);
 
             if (req == null)
                 return null;
@@ -652,40 +612,24 @@ namespace AMMS.Application.Services
             order? ord = null;
             if (req.order_id.HasValue && req.order_id.Value > 0)
             {
-                ord = await _db.orders
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.order_id == req.order_id.Value, ct);
+                ord = await _paymentRepo.GetOrderForPaymentAsync(req.order_id.Value, ct);
             }
 
             int? resolvedEstimateId = payment.estimate_id ?? req.accepted_estimate_id;
             if ((!resolvedEstimateId.HasValue || resolvedEstimateId.Value <= 0) && req.order_request_id > 0)
             {
-                resolvedEstimateId = await _db.cost_estimates
-                    .AsNoTracking()
-                    .Where(x => x.order_request_id == req.order_request_id)
-                    .OrderByDescending(x => x.is_active)
-                    .ThenByDescending(x => x.estimate_id)
-                    .Select(x => (int?)x.estimate_id)
-                    .FirstOrDefaultAsync(ct);
+                resolvedEstimateId = await _paymentRepo.GetLatestEstimateIdForRequestAsync(req.order_request_id, ct);
             }
 
             cost_estimate? est = null;
             if (resolvedEstimateId.HasValue && resolvedEstimateId.Value > 0)
             {
-                est = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.estimate_id == resolvedEstimateId.Value, ct);
+                est = await _paymentRepo.GetEstimateByIdForPaymentAsync(resolvedEstimateId.Value, ct);
             }
 
             int? resolvedQuoteId = payment.quote_id ?? req.quote_id;
 
-            var paidPayments = await _db.payments
-                .AsNoTracking()
-                .Where(x =>
-                    x.order_request_id == payment.order_request_id &&
-                    x.provider == "PAYOS" &&
-                    (x.status == "PAID" || x.status == "SUCCESS"))
-                .ToListAsync(ct);
+            var paidPayments = await _paymentRepo.GetPaidOrSuccessPaymentsByRequestIdAsync(payment.order_request_id, ct);
 
             static DateTime GetSortTime(payment x)
             {
@@ -860,9 +804,7 @@ namespace AMMS.Application.Services
                 payment.payos_transaction_id = receiptStatus.transaction_id;
             }
 
-            var request = await _db.order_requests
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_request_id == payment.order_request_id, ct);
+            var request = await _paymentRepo.GetRequestWithTrackingForPaymentAsync(payment.order_request_id, ct);
 
             if (request == null)
                 throw new InvalidOperationException("Order request not found.");
@@ -870,9 +812,7 @@ namespace AMMS.Application.Services
             order? order = null;
             if (request.order_id.HasValue && request.order_id.Value > 0)
             {
-                order = await _db.orders
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.order_id == request.order_id.Value, ct);
+                order = await _paymentRepo.GetOrderForPaymentAsync(request.order_id.Value, ct);
             }
 
             int? resolvedEstimateId = payment.estimate_id ?? request.accepted_estimate_id;
@@ -880,31 +820,15 @@ namespace AMMS.Application.Services
 
             if (resolvedEstimateId.HasValue && resolvedEstimateId.Value > 0)
             {
-                estimate = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.estimate_id == resolvedEstimateId.Value, ct);
+                estimate = await _paymentRepo.GetEstimateByIdForPaymentAsync(resolvedEstimateId.Value, ct);
             }
 
             if (estimate == null)
             {
-                estimate = await _db.cost_estimates
-                    .AsNoTracking()
-                    .Where(x => x.order_request_id == request.order_request_id)
-                    .OrderByDescending(x => x.is_active)
-                    .ThenByDescending(x => x.estimate_id)
-                    .FirstOrDefaultAsync(ct);
+                estimate = await _paymentRepo.GetLatestEstimateForPaymentAsync(request.order_request_id, ct);
             }
 
-            var allPaidPayments = await _db.payments
-    .AsNoTracking()
-    .Where(x =>
-        x.order_request_id == request.order_request_id &&
-        x.provider == "PAYOS" &&
-        (
-            x.status == "PAID" ||
-            x.status == "SUCCESS"
-        ))
-    .ToListAsync(ct);
+            var allPaidPayments = await _paymentRepo.GetPaidOrSuccessPaymentsByRequestIdAsync(request.order_request_id, ct);
 
             static DateTime GetSortTime(payment x)
             {
@@ -1080,8 +1004,7 @@ namespace AMMS.Application.Services
                 if (!receiptStatus.is_paid)
                     return;
 
-                var request = await _db.order_requests
-                    .FirstOrDefaultAsync(x => x.order_request_id == payment.order_request_id, ct);
+                var request = await _paymentRepo.GetRequestWithTrackingForPaymentAsync(payment.order_request_id, ct);
 
                 if (request == null)
                     return;
@@ -1127,7 +1050,7 @@ namespace AMMS.Application.Services
                 else
                     request.deposit_receipt_path = url;
 
-                await _db.SaveChangesAsync(ct);
+                await _paymentRepo.SaveChangesAsync(ct);
             }
             catch (Exception ex)
             {
@@ -1315,10 +1238,7 @@ namespace AMMS.Application.Services
              * Vì nếu PayOS live trả PAID thì ta cần sync lại tbl payments.
              */
            
-            var payment = await _db.payments
-                .Where(x => x.provider == "PAYOS" && x.order_code == orderCode)
-                .OrderByDescending(x => x.payment_id)
-                .FirstOrDefaultAsync(ct);
+            var payment = await _paymentRepo.GetLatestPayOsPaymentForUpdateAsync(orderCode, ct);
 
             if (payment == null)
                 return null;
@@ -1332,7 +1252,7 @@ namespace AMMS.Application.Services
             if (receiptStatus.is_paid)
             {
                 SyncTrackedPaymentFromReceiptStatus(payment, receiptStatus);
-                await _db.SaveChangesAsync(ct);
+                await _paymentRepo.SaveChangesAsync(ct);
             }
 
             return (payment, receiptStatus);

@@ -60,7 +60,7 @@ namespace AMMS.Infrastructure.Repositories
 
             if (supplier == null) return null;
 
-            // ✅ baseQuery: thêm cost_price
+            // Truy vấn cơ sở, có kèm cost_price.
             var baseQuery =
                 from sm in _db.supplier_materials.AsNoTracking()
                 where sm.supplier_id == supplierId

@@ -1,25 +1,27 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
+using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Helpers;
 using Hangfire;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.API.Jobs
 {
     public sealed class AutoSendDealAfterVerifiedJob
     {
-        private readonly AppDbContext _db;
+        private readonly IBackgroundJobRepository _jobRepo;
         private readonly IDealService _dealService;
+        private readonly IAuditLogRepository _auditRepo;
         private readonly ILogger<AutoSendDealAfterVerifiedJob> _logger;
 
         public AutoSendDealAfterVerifiedJob(
-            AppDbContext db,
+            IBackgroundJobRepository jobRepo,
             IDealService dealService,
+            IAuditLogRepository auditRepo,
             ILogger<AutoSendDealAfterVerifiedJob> logger)
         {
-            _db = db;
+            _jobRepo = jobRepo;
             _dealService = dealService;
+            _auditRepo = auditRepo;
             _logger = logger;
         }
 
@@ -29,30 +31,9 @@ namespace AMMS.API.Jobs
             var now = AppTime.NowVnUnspecified();
             var verifiedBefore = now.AddHours(-24);
 
-            var candidates = await _db.order_requests
-                .AsNoTracking()
-                .Where(req =>
-                    req.process_status == "Verified" &&
-                    req.verified_at != null &&
-                    req.verified_at <= verifiedBefore &&
-                    req.quote_expires_at != null &&
-                    req.quote_expires_at > now &&
-                    req.customer_email != null &&
-                    req.customer_email != "" &&
-                    _db.cost_estimates.Any(est =>
-                        est.order_request_id == req.order_request_id &&
-                        est.is_active))
-                .OrderBy(req => req.verified_at)
-                .Select(req => new AutoSendCandidate
-                {
-                    RequestId = req.order_request_id,
-                    VerifiedAt = req.verified_at!.Value,
-                    QuoteExpiresAt = req.quote_expires_at!.Value,
-                    CustomerEmail = req.customer_email!
-                })
-                .ToListAsync(ct);
+            var candidateIds = await _jobRepo.GetVerifiedDealRequestIdsAsync(now, ct);
 
-            if (candidates.Count == 0)
+            if (candidateIds.Count == 0)
             {
                 _logger.LogInformation(
                     "[AutoSendDealAfterVerifiedJob] No eligible verified requests older than 24h");
@@ -61,51 +42,50 @@ namespace AMMS.API.Jobs
 
             _logger.LogInformation(
                 "[AutoSendDealAfterVerifiedJob] Found {Count} eligible requests for auto send-deal",
-                candidates.Count);
+                candidateIds.Count);
 
-            foreach (var item in candidates)
+            foreach (var requestId in candidateIds)
             {
                 if (ct.IsCancellationRequested)
                     break;
 
                 try
                 {
-                    await _dealService.SendDealAndEmailAsync(item.RequestId);
+                    await _dealService.SendDealAndEmailAsync(requestId);
 
                     _logger.LogInformation(
-                        "[AutoSendDealAfterVerifiedJob] Auto send-deal success. RequestId={RequestId}; VerifiedAt={VerifiedAt}; QuoteExpiresAt={QuoteExpiresAt}; CustomerEmail={CustomerEmail}",
-                        item.RequestId,
-                        item.VerifiedAt,
-                        item.QuoteExpiresAt,
-                        item.CustomerEmail);
+                        "[AutoSendDealAfterVerifiedJob] Auto send-deal success. RequestId={RequestId}",
+                        requestId);
                 }
                 catch (InvalidOperationException ex)
                 {
                     _logger.LogWarning(
                         ex,
                         "[AutoSendDealAfterVerifiedJob] Skip RequestId={RequestId}. State changed or already sent.",
-                        item.RequestId);
+                        requestId);
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(
                         ex,
                         "[AutoSendDealAfterVerifiedJob] Auto send-deal failed. RequestId={RequestId}",
-                        item.RequestId);
+                        requestId);
                 }
             }
 
             _logger.LogInformation(
                 "[AutoSendDealAfterVerifiedJob] Finished processing {Count} request(s)",
-                candidates.Count);
-        }
+                candidateIds.Count);
 
-        private sealed class AutoSendCandidate
-        {
-            public int RequestId { get; set; }
-            public DateTime VerifiedAt { get; set; }
-            public DateTime QuoteExpiresAt { get; set; }
-            public string CustomerEmail { get; set; } = string.Empty;
+            if (candidateIds.Count > 0)
+            {
+                await _auditRepo.WriteSystemJobAsync(
+                    jobName: nameof(AutoSendDealAfterVerifiedJob),
+                    action: "AUTO_SEND_DEAL",
+                    entity: "order_request",
+                    detail: $"candidates={candidateIds.Count}",
+                    ct: ct);
+            }
         }
     }
 }

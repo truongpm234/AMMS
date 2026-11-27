@@ -6,14 +6,11 @@ using System.Threading.Tasks;
 
 namespace AMMS.Shared.DTOs.Exceptions
 {
-    namespace AMMS.Application.Exceptions
+    public sealed class PayOsException : Exception
     {
-        public sealed class PayOsException : Exception
-        {
-            public PayOsException(string message) : base(message) { }
+        public PayOsException(string message) : base(message) { }
 
-            public PayOsException(string message, Exception? innerException)
-                : base(message, innerException) { }
-        }
+        public PayOsException(string message, Exception? innerException)
+            : base(message, innerException) { }
     }
 }

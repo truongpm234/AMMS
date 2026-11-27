@@ -6,7 +6,7 @@ namespace AMMS.Infrastructure.Interfaces
     {
         Task<int> CountAsync(CancellationToken ct = default);
 
-        // ⬇️ dùng cho list có kèm materials
+        // Dùng cho list có kèm materials.
         Task<List<SupplierLiteDto>> GetPagedAsync(
         int skip, int take, CancellationToken ct = default);
 

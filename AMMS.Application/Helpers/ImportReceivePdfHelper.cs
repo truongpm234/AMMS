@@ -31,9 +31,7 @@ namespace AMMS.Application.Helpers
 
             /*
              * FIX CHÍNH:
-             * Group theo order_id.
-             * Trước đây nếu sources có 3 production của cùng 1 order thì PDF dễ bị 3 dòng.
-             * Bây giờ 1 order chỉ còn 1 dòng.
+             * Group theo order_id: 1 order chỉ còn 1 dòng.
              */
             var orderRows = sources
                 .GroupBy(x => new

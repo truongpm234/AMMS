@@ -1,24 +1,27 @@
 ﻿using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
+using AMMS.Infrastructure.Interfaces;
+using AMMS.Infrastructure.Models;
 using AMMS.Shared.Helpers;
 using Hangfire;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.API.Jobs
 {
     public sealed class AutoStartProductionJob
     {
-        private readonly AppDbContext _db;
+        private readonly IBackgroundJobRepository _jobRepo;
         private readonly IProductionService _productionService;
+        private readonly IAuditLogRepository _auditRepo;
         private readonly ILogger<AutoStartProductionJob> _logger;
 
         public AutoStartProductionJob(
-            AppDbContext db,
+            IBackgroundJobRepository jobRepo,
             IProductionService productionService,
+            IAuditLogRepository auditRepo,
             ILogger<AutoStartProductionJob> logger)
         {
-            _db = db;
+            _jobRepo = jobRepo;
             _productionService = productionService;
+            _auditRepo = auditRepo;
             _logger = logger;
         }
 
@@ -27,69 +30,7 @@ namespace AMMS.API.Jobs
         {
             var now = AppTime.NowVnUnspecified();
 
-            /*
-             * Sửa quan trọng:
-             * Trước đây job lấy theo order_id và gọi StartProductionAndPromoteFirstTaskAsync(orderId).
-             * Bây giờ phải lấy theo prod_id và gọi StartProductionAndPromoteFirstTaskByProdIdAsync(prodId).
-             *
-             * Lý do:
-             * Một order có thể có nhiều production:
-             * - SINGLE
-             * - GROUP
-             * - SPLIT
-             *
-             * Nếu start bằng order_id thì SINGLE/SPLIT dễ bị start nhầm cùng lúc.
-             */
-            var dueProductions = await (
-                from p in _db.productions.AsNoTracking()
-
-                join o0 in _db.orders.AsNoTracking()
-                    on p.order_id equals (int?)o0.order_id into oj
-                from o in oj.DefaultIfEmpty()
-
-                where p.end_date == null
-                      && p.actual_start_date == null
-                      && p.planned_start_date != null
-                      && p.planned_start_date <= now
-                      && p.status == "Scheduled"
-
-                      /*
-                       * SINGLE/SPLIT có order_id:
-                       * phải check order đã confirmed layout và ready.
-                       *
-                       * GROUP không có order_id:
-                       * không join được order trực tiếp.
-                       * Service sẽ tự check member orders trong prod_orders.
-                       */
-                      && (
-                            (
-                                p.order_id != null
-                                && o != null
-                                && o.layout_confirmed == true
-                                && o.is_production_ready == true
-                            )
-                            ||
-                            (
-                                p.order_id == null
-                                && p.prod_kind == "GROUP"
-                            )
-                         )
-
-                orderby p.planned_start_date, p.prod_id
-
-                select new DueProductionRow
-                {
-                    ProdId = p.prod_id,
-                    OrderId = p.order_id,
-                    ProdKind = p.prod_kind,
-                    ProductionCode = p.code,
-                    PlannedStart = p.planned_start_date,
-                    ProductionStatus = p.status,
-                    OrderStatus = o != null ? o.status : null,
-                    LayoutConfirmed = o != null ? o.layout_confirmed : null,
-                    IsProductionReady = o != null ? o.is_production_ready : null
-                }
-            ).ToListAsync(ct);
+            var dueProductions = await _jobRepo.GetDueScheduledProductionsAsync(now, ct);
 
             if (dueProductions.Count == 0)
             {
@@ -189,27 +130,17 @@ namespace AMMS.API.Jobs
                 successCount,
                 skippedCount,
                 failCount);
-        }
 
-        private sealed class DueProductionRow
-        {
-            public int ProdId { get; set; }
-
-            public int? OrderId { get; set; }
-
-            public string? ProdKind { get; set; }
-
-            public string? ProductionCode { get; set; }
-
-            public DateTime? PlannedStart { get; set; }
-
-            public string? ProductionStatus { get; set; }
-
-            public string? OrderStatus { get; set; }
-
-            public bool? LayoutConfirmed { get; set; }
-
-            public bool? IsProductionReady { get; set; }
+            // Audit cho job hệ thống: chỉ ghi khi có thay đổi trạng thái thực sự
+            if (successCount > 0 || failCount > 0)
+            {
+                await _auditRepo.WriteSystemJobAsync(
+                    jobName: nameof(AutoStartProductionJob),
+                    action: "AUTO_START_PRODUCTION",
+                    entity: "productions",
+                    detail: $"due={dueProductions.Count}, success={successCount}, skipped={skippedCount}, failed={failCount}",
+                    ct: ct);
+            }
         }
     }
 }

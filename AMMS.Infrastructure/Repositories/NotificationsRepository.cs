@@ -74,5 +74,35 @@ namespace AMMS.Infrastructure.Repositories
             }
             return false;
         }
+
+        /// <summary>
+        /// Đánh dấu tất cả thông báo chưa đọc của một role (và user nếu có) thành đã đọc.
+        /// </summary>
+        public async Task<bool> MarkAllAsReadAsync(int role_id, int? user_id)
+        {
+            // Lấy query danh sách thông báo chưa đọc dựa theo role_id (giống API GetNotiByRoleId)
+            var query = _db.notifications.Where(n => n.RoleId == role_id && n.IsCheck == false);
+
+            // Nếu có user_id (trường hợp của role consultant) thì lọc thêm
+            if (user_id.HasValue)
+            {
+                query = query.Where(n => n.UserId == user_id.Value);
+            }
+
+            var unreadNotis = await query.ToListAsync();
+
+            if (!unreadNotis.Any()) return false;
+
+            // Đổi toàn bộ trạng thái thành đã đọc
+            foreach (var noti in unreadNotis)
+            {
+                noti.IsCheck = true;
+            }
+
+            _db.notifications.UpdateRange(unreadNotis);
+            await _db.SaveChangesAsync();
+
+            return true;
+        }
     }
 }

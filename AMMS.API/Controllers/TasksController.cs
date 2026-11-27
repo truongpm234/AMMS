@@ -1,9 +1,9 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Productions;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -14,28 +14,28 @@ using static AMMS.Shared.DTOs.Productions.TaskQrResponse;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class TasksController : ControllerBase
 {
     private readonly ITaskRepository _taskRepo;
     private readonly ITaskQrTokenService _tokenSvc;
     private readonly ITaskScanService _scanSvc;
     private readonly ITaskService _taskService;
-    private readonly AppDbContext _db;
+    private readonly IProductionExecutionRepository _productionExecutionRepo;
     private readonly IHubContext<RealtimeHub> _hub;
     private readonly ICloudinaryFileStorageService _fileStorage;
     private readonly IConfiguration _configuration;
 
     public TasksController(
-        AppDbContext db,
         IHubContext<RealtimeHub> hub,
         ITaskRepository taskRepo,
         ITaskQrTokenService tokenSvc,
         ITaskScanService scanSvc,
         ITaskService taskService,
         ICloudinaryFileStorageService fileStorage,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IProductionExecutionRepository productionExecutionRepo)
     {
-        _db = db;
         _taskRepo = taskRepo;
         _tokenSvc = tokenSvc;
         _scanSvc = scanSvc;
@@ -43,6 +43,7 @@ public class TasksController : ControllerBase
         _hub = hub;
         _fileStorage = fileStorage;
         _configuration = configuration;
+        _productionExecutionRepo = productionExecutionRepo;
     }
 
     private int? GetCurrentUserId()
@@ -67,11 +68,7 @@ public class TasksController : ControllerBase
             });
         }
 
-        var taskForPrepare = await _db.tasks
-            .AsNoTracking()
-            .Include(x => x.process)
-            .Include(x => x.prod)
-            .FirstOrDefaultAsync(x => x.task_id == taskId, ct);
+        var taskForPrepare = await _productionExecutionRepo.GetTaskWithProdAndProcessNoTrackingAsync(taskId, ct);
 
         if (taskForPrepare == null)
         {
@@ -223,9 +220,7 @@ public class TasksController : ControllerBase
     {
         if (taskMeta.prod == null)
         {
-            taskMeta.prod = await _db.productions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.prod_id == taskMeta.prod_id, ct);
+            taskMeta.prod = await _productionExecutionRepo.GetProductionWithTrackingByIdAsync(taskMeta.prod_id.Value, ct);
         }
 
         if (taskMeta.prod == null)
@@ -241,9 +236,7 @@ public class TasksController : ControllerBase
             taskMeta,
             ct);
 
-        var groupStageCount = await _db.tasks
-            .AsNoTracking()
-            .CountAsync(x => x.prod_id == prod.prod_id, ct);
+        var groupStageCount = await _productionExecutionRepo.CountTasksByProdIdAsync(prod.prod_id, ct);
 
         var processCode = NormQrProcessCode(taskMeta.process?.process_code);
         var processName = taskMeta.process?.process_name;
@@ -437,15 +430,7 @@ public class TasksController : ControllerBase
     {
         var result = new GroupQrComposition();
 
-        var links = await _db.task_links
-            .AsNoTracking()
-            .Where(x =>
-                x.group_task_id == groupTask.task_id &&
-                (
-                    x.status == null ||
-                    x.status.ToUpper() != "CANCELLED"
-                ))
-            .ToListAsync(ct);
+        var links = await _productionExecutionRepo.GetActiveTaskLinksNoTrackingAsync(groupTask.task_id, ct);
 
         result.link_qty_plan = links.Sum(x => Math.Max(x.qty_plan, 0));
 
@@ -461,11 +446,7 @@ public class TasksController : ControllerBase
             return result;
         }
 
-        var methods = await _db.productions
-            .AsNoTracking()
-            .Where(x => singleProdIds.Contains(x.prod_id))
-            .Select(x => x.prod_method)
-            .ToListAsync(ct);
+        var methods = await _productionExecutionRepo.GetProdMethodsByIdsAsync(singleProdIds, ct);
 
         result.member_methods = methods
             .Select(NormQrMethod)
@@ -767,16 +748,13 @@ public class TasksController : ControllerBase
         }
 
         var dep = await ProductionDependencyValidator.CheckTaskCanStartAsync(
-            _db,
+            _productionExecutionRepo,
             req.task_id,
             ct);
 
         if (!dep.can_start)
         {
-            var currentTaskMeta = await _db.tasks
-                .AsNoTracking()
-                .Include(x => x.process)
-                .FirstOrDefaultAsync(x => x.task_id == req.task_id, ct);
+            var currentTaskMeta = await _productionExecutionRepo.GetTaskWithProcessNoTrackingAsync(req.task_id, ct);
 
             return BadRequest(new
             {
@@ -789,11 +767,7 @@ public class TasksController : ControllerBase
             });
         }
 
-        var taskMeta = await _db.tasks
-            .AsNoTracking()
-            .Include(x => x.prod)
-            .Include(x => x.process)
-            .FirstOrDefaultAsync(x => x.task_id == req.task_id, ct);
+        var taskMeta = await _productionExecutionRepo.GetTaskWithProdAndProcessNoTrackingAsync(req.task_id, ct);
 
         if (taskMeta == null)
         {
@@ -1121,20 +1095,11 @@ public class TasksController : ControllerBase
             });
         }
 
-        var exists = await _db.tasks
-            .AsNoTracking()
-            .AnyAsync(x => x.task_id == payload.task_id, ct);
-        var prodId = await _db.tasks
-            .AsNoTracking()
-            .Where(x => x.task_id == payload.task_id)
-            .Select(x => x.prod_id)
-            .FirstOrDefaultAsync(ct);
+        var exists = await _productionExecutionRepo.TaskExistsAsync(payload.task_id, ct);
+        var taskLite = await _productionExecutionRepo.GetTaskLiteAsync(payload.task_id, ct);
 
-        var taskName = await _db.tasks
-            .AsNoTracking()
-            .Where(x => x.task_id == payload.task_id)
-            .Select(x => x.name)
-            .FirstOrDefaultAsync(ct);
+        var prodId = taskLite?.prod_id;
+        var taskName = taskLite?.name;
 
         if (!exists)
         {
@@ -1514,7 +1479,7 @@ public class TasksController : ControllerBase
     [HttpGet("get-all-task")]
     public async Task<IActionResult> GetAllTask()
     {
-        var task = await _db.tasks.ToListAsync();
+        var task = await _productionExecutionRepo.GetAllTasksLiteAsync();
         return Ok(task);
     }
 
@@ -1617,9 +1582,7 @@ public class TasksController : ControllerBase
     {
         if (taskMeta?.prod == null)
         {
-            taskMeta!.prod = await _db.productions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.prod_id == taskMeta.prod_id, ct);
+            taskMeta!.prod = await _productionExecutionRepo.GetProductionWithTrackingByIdAsync(taskMeta.prod_id.Value, ct);
         }
 
         if (taskMeta?.prod == null)

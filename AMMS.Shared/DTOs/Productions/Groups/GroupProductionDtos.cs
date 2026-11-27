@@ -6,11 +6,6 @@ using System.Threading.Tasks;
 
 namespace AMMS.Shared.DTOs.Productions.Groups
 {
-    public class SuggestGroupProductionRequest
-    {
-        public int? product_type_id { get; set; }
-    }
-
     public class SuggestedGroupProductionDto
     {
         public string? suggestion_key { get; set; }

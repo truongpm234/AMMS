@@ -99,7 +99,7 @@ namespace AMMS.Infrastructure.Repositories
                 paper_code = displayPaperCode,
                 paper_name = displayPaperName,
                 wave_type = displayWaveType,
-                order_code = payment.order_code,
+                order_code = payment?.order_code ?? 0,
                 ink_type_names = estimate?.ink_type_names,
 
                 paper_alternative = estimate?.paper_alternative,
@@ -224,6 +224,17 @@ namespace AMMS.Infrastructure.Repositories
         public Task<int> CountAsync()
         {
             return _db.order_requests.AsNoTracking().CountAsync();
+        }
+
+        public async Task<int> CountPagedAsync(int? consultantUserId = null)
+        {
+            // Tổng số request để FE hiện được "Trang x/y" cho Requests/paged.
+            var q = _db.order_requests.AsNoTracking();
+
+            if (consultantUserId.HasValue)
+                q = q.Where(r => r.assigned_consultant == consultantUserId.Value);
+
+            return await q.CountAsync();
         }
 
         public Task<List<RequestPagedDto>> GetPagedAsync(int skip, int takePlusOne, int? consultantUserId = null)
@@ -1507,6 +1518,21 @@ namespace AMMS.Infrastructure.Repositories
                 return dt;
 
             return DateTime.SpecifyKind(dt, DateTimeKind.Unspecified);
+        }
+
+        public async Task<T> ExecuteInTransactionAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken ct = default)
+        {
+            var strategy = _db.Database.CreateExecutionStrategy();
+
+            return await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+
+                var result = await action(ct);
+
+                await tx.CommitAsync(ct);
+                return result;
+            });
         }
 
         private sealed class ProcessStepVm

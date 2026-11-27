@@ -1,5 +1,5 @@
-﻿using AMMS.Infrastructure.DBContext;
-using AMMS.Infrastructure.Entities;
+﻿using AMMS.Infrastructure.Entities;
+using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
 
@@ -38,20 +38,13 @@ namespace AMMS.Application.Helpers
     public static class ProductionMachinePlanHelper
     {
         public static async Task<DateTime> ResolveEarliestScheduleAnchorAsync(
-            AppDbContext db,
+            IProductionExecutionRepository repo,
             WorkCalendar cal,
             CancellationToken ct)
         {
             var now = AppTime.NowVnUnspecified();
 
-            var hours = await db.estimate_config
-                .AsNoTracking()
-                .Where(x =>
-                    x.config_group == "planning" &&
-                    x.config_key == "min_start_wait_hours")
-                .OrderByDescending(x => x.updated_at)
-                .Select(x => (decimal?)x.value_num)
-                .FirstOrDefaultAsync(ct);
+            var hours = await repo.GetMinStartWaitHoursAsync(ct);
 
             var resolvedHours = hours.HasValue && hours.Value > 0m
                 ? hours.Value
@@ -69,7 +62,7 @@ namespace AMMS.Application.Helpers
         }
 
         public static async Task<List<MachineTaskPlanDto>> BuildMachinePlanAsync(
-            AppDbContext db,
+            IProductionExecutionRepository repo,
             WorkCalendar cal,
             int productTypeId,
             IReadOnlyList<string> processCodes,
@@ -92,14 +85,7 @@ namespace AMMS.Application.Helpers
             inMemoryReservations ??= new List<MachineReservationDto>();
             requiredUnitsByProcessCode ??= new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
 
-            var allSteps = await db.product_type_processes
-                .AsNoTracking()
-                .Where(x =>
-                    x.product_type_id == productTypeId &&
-                    (x.is_active ?? true))
-                .OrderBy(x => x.seq_num)
-                .ThenBy(x => x.process_id)
-                .ToListAsync(ct);
+            var allSteps = await repo.GetProductTypeProcessStepsAsync(productTypeId, ct);
 
             var steps = allSteps
                 .Where(x => codes.Contains(Norm(x.process_code)))
@@ -132,7 +118,7 @@ namespace AMMS.Application.Helpers
                 var processCode = Norm(step.process_code);
 
                 var machine = await ResolveMachineAsync(
-                    db,
+                    repo,
                     step,
                     processCode,
                     ct);
@@ -150,7 +136,7 @@ namespace AMMS.Application.Helpers
                     effectiveCapacity);
 
                 var busy = await LoadBusyIntervalsAsync(
-                    db,
+                    repo,
                     machine.machine_code,
                     cursor,
                     ct);
@@ -214,7 +200,7 @@ namespace AMMS.Application.Helpers
         }
 
         private static async Task<machine> ResolveMachineAsync(
-            AppDbContext db,
+            IProductionExecutionRepository repo,
             product_type_process step,
             string processCode,
             CancellationToken ct)
@@ -223,10 +209,7 @@ namespace AMMS.Application.Helpers
                 ? step.machine.Trim()
                 : processCode;
 
-            var machines = await db.machines
-                .AsNoTracking()
-                .Where(x => x.is_active)
-                .ToListAsync(ct);
+            var machines = await repo.GetActiveMachinesNoTrackingAsync(ct);
 
             var exact = machines
                 .Where(x => SameCode(x.machine_code, wantedMachineCode))
@@ -253,48 +236,15 @@ namespace AMMS.Application.Helpers
         }
 
         private static async Task<List<BusyInterval>> LoadBusyIntervalsAsync(
-            AppDbContext db,
+            IProductionExecutionRepository repo,
             string machineCode,
             DateTime anchor,
             CancellationToken ct)
         {
             var key = Norm(machineCode);
 
-            var rows = await (
-                from t in db.tasks.AsNoTracking()
+            var rows = await repo.GetUnfinishedBusyIntervalsByMachineAsync(key, ct);
 
-                join p0 in db.productions.AsNoTracking()
-                    on t.prod_id equals p0.prod_id into pj
-                from p in pj.DefaultIfEmpty()
-
-                where t.machine != null
-                      && t.machine.Trim().ToUpper() == key
-                      && !(
-                            t.status != null &&
-                            t.status.ToUpper() == "FINISHED"
-                         )
-                      && (
-                            p == null ||
-                            p.status == null ||
-                            (
-                                p.status.ToUpper() != "CANCELLED" &&
-                                p.status.ToUpper() != "COMPLETED" &&
-                                p.status.ToUpper() != "FINISHED" &&
-                                p.status.ToUpper() != "IMPORTING" &&
-                                p.status.ToUpper() != "DELIVERY"
-                            )
-                         )
-
-                select new
-                {
-                    /*
-                     * Quan trọng:
-                     * Ưu tiên actual trước.
-                     */
-                    Start = t.start_time ?? t.planned_start_time,
-                    End = t.end_time ?? t.planned_end_time
-                }
-            ).ToListAsync(ct);
 
             return rows
                 .Where(x => x.Start.HasValue && x.End.HasValue)

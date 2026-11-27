@@ -36,6 +36,9 @@ namespace AMMS.Shared.DTOs.Estimates
         // Nhóm cấu hình lập lịch sản xuất / giờ làm việc.
         public PlanningUpdateDto? planning { get; set; }
 
+        // Nhóm cấu hình ghép nhóm sản xuất (setup / changeover / giới hạn batch).
+        public GroupingUpdateDto? grouping { get; set; }
+
         // Nhóm cấu hình thanh toán khi giao hàng.
         public DeliveryPaymentUpdateDto? delivery_payment { get; set; }
     }
@@ -269,5 +272,38 @@ namespace AMMS.Shared.DTOs.Estimates
 
         /// <summary>Giờ kết thúc làm việc. Format HH:mm.</summary>
         public string? work_end_time { get; set; }
+    }
+
+    /// <summary>
+    /// Cấu hình ghép nhóm sản xuất. Chỉ field nào có giá trị mới được ghi đè.
+    /// </summary>
+    public class GroupingUpdateDto
+    {
+        /// <summary>Setup công đoạn Phủ (phút).</summary>
+        public decimal? setup_minutes_phu { get; set; }
+
+        /// <summary>Setup công đoạn Cán (phút).</summary>
+        public decimal? setup_minutes_can { get; set; }
+
+        /// <summary>Setup công đoạn Bồi (phút).</summary>
+        public decimal? setup_minutes_boi { get; set; }
+
+        /// <summary>Setup mặc định cho công đoạn khác (phút).</summary>
+        public decimal? setup_minutes_default { get; set; }
+
+        /// <summary>Changeover công đoạn Phủ (phút).</summary>
+        public decimal? changeover_minutes_phu { get; set; }
+
+        /// <summary>Changeover công đoạn Cán (phút).</summary>
+        public decimal? changeover_minutes_can { get; set; }
+
+        /// <summary>Changeover công đoạn Bồi (phút).</summary>
+        public decimal? changeover_minutes_boi { get; set; }
+
+        /// <summary>Changeover mặc định (phút).</summary>
+        public decimal? changeover_minutes_default { get; set; }
+
+        /// <summary>Số đơn tối đa trong 1 batch ghép nhóm (2..50).</summary>
+        public int? max_orders_per_group_batch { get; set; }
     }
 }

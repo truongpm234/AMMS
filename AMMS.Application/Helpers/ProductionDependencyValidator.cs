@@ -1,6 +1,7 @@
 ﻿using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
-using Microsoft.EntityFrameworkCore;
+using AMMS.Infrastructure.Interfaces;
+using AMMS.Infrastructure.Models;
 
 namespace AMMS.Application.Helpers;
 
@@ -43,17 +44,11 @@ public static class ProductionDependencyValidator
     };
 
     public static async Task<ProductionDependencyCheckResult> CheckProductionCanStartAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int prodId,
         CancellationToken ct = default)
     {
-        var firstTask = await db.tasks
-            .AsNoTracking()
-            .Include(x => x.process)
-            .Where(x => x.prod_id == prodId)
-            .OrderBy(x => x.seq_num)
-            .ThenBy(x => x.task_id)
-            .FirstOrDefaultAsync(ct);
+        var firstTask = await repo.GetFirstTaskWithProcessByProdIdAsync(prodId, ct);
 
         if (firstTask == null)
         {
@@ -64,25 +59,21 @@ public static class ProductionDependencyValidator
                 {
                     new()
                     {
-                        message = $"LSX {prodId} chưa có task."
+                        message = $"LSX {prodId} chua có task."
                     }
                 }
             };
         }
 
-        return await CheckTaskCanStartAsync(db, firstTask.task_id, ct);
+        return await CheckTaskCanStartAsync(repo, firstTask.task_id, ct);
     }
 
     public static async Task<ProductionDependencyCheckResult> CheckTaskCanStartAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int taskId,
         CancellationToken ct = default)
     {
-        var currentTask = await db.tasks
-            .AsNoTracking()
-            .Include(x => x.process)
-            .Include(x => x.prod)
-            .FirstOrDefaultAsync(x => x.task_id == taskId, ct);
+        var currentTask = await repo.GetTaskWithProcessAndProdAsync(taskId, ct);
 
         if (currentTask == null)
         {
@@ -94,7 +85,7 @@ public static class ProductionDependencyValidator
                     new()
                     {
                         current_task_id = taskId,
-                        message = $"Task {taskId} không tồn tại."
+                        message = $"Task {taskId} không t?n t?i."
                     }
                 }
             };
@@ -110,15 +101,13 @@ public static class ProductionDependencyValidator
                     new()
                     {
                         current_task_id = taskId,
-                        message = $"Task {taskId} chưa gắn production."
+                        message = $"Task {taskId} chua g?n production."
                     }
                 }
             };
         }
 
-        var currentProd = await db.productions
-            .AsNoTracking()
-            .FirstOrDefaultAsync(x => x.prod_id == currentTask.prod_id.Value, ct);
+        var currentProd = await repo.GetProductionWithTrackingByIdAsync(currentTask.prod_id.Value, ct);
 
         if (currentProd == null)
         {
@@ -130,7 +119,7 @@ public static class ProductionDependencyValidator
                     new()
                     {
                         current_task_id = taskId,
-                        message = $"Không tìm thấy production của task {taskId}."
+                        message = $"Không tìm th?y production c?a task {taskId}."
                     }
                 }
             };
@@ -148,7 +137,7 @@ public static class ProductionDependencyValidator
                     new()
                     {
                         current_task_id = taskId,
-                        message = $"Task {taskId} chưa có process_code."
+                        message = $"Task {taskId} chua có process_code."
                     }
                 }
             };
@@ -156,15 +145,15 @@ public static class ProductionDependencyValidator
 
         /*
          * 1. Check riêng cho case SUB/BOTH:
-         * Production sau chỉ được start khi production đầu RALO,CAT,IN đã Importing.
+         * Production sau ch? du?c start khi production d?u RALO,CAT,IN dã Importing.
          *
-         * FIX quan trọng:
-         * Không được nhận diện production đầu SUB bằng prod_method = SUB/BOTH.
-         * Vì production SPLIT BE,DUT,DAN cũng kế thừa prod_method = SUB/BOTH.
-         * Chỉ nhận diện bằng actual path task của production đó.
+         * FIX quan tr?ng:
+         * Không du?c nh?n di?n production d?u SUB b?ng prod_method = SUB/BOTH.
+         * Vì production SPLIT BE,DUT,DAN cung k? th?a prod_method = SUB/BOTH.
+         * Ch? nh?n di?n b?ng actual path task c?a production dó.
          */
         var subHeadGate = await CheckSubHeadProductionMustBeImportingAsync(
-            db,
+            repo,
             currentProd,
             currentTask.task_id,
             ct);
@@ -173,14 +162,14 @@ public static class ProductionDependencyValidator
             return subHeadGate;
 
         /*
-         * 2. Check pipeline nội bộ trong cùng production.
-         * Ví dụ:
-         * - GROUP PHU,CAN: CAN chỉ được start khi PHU Finished.
-         * - SPLIT BE,DUT,DAN: DUT chỉ được start khi BE Finished.
-         * - SINGLE RALO,CAT,IN: CAT chỉ được start khi RALO Finished.
+         * 2. Check pipeline n?i b? trong cùng production.
+         * Ví d?:
+         * - GROUP PHU,CAN: CAN ch? du?c start khi PHU Finished.
+         * - SPLIT BE,DUT,DAN: DUT ch? du?c start khi BE Finished.
+         * - SINGLE RALO,CAT,IN: CAT ch? du?c start khi RALO Finished.
          */
         var internalPipeline = await CheckInternalProductionPipelineAsync(
-            db,
+            repo,
             currentTask,
             ct);
 
@@ -203,21 +192,20 @@ public static class ProductionDependencyValidator
 
         /*
          * 3. Check pipeline logic theo order path.
-         * Đây là phần nối giữa các production:
-         * - GROUP PHU phải đợi SINGLE IN của từng order.
-         * - SPLIT BE phải đợi GROUP CAN.
+         * Ðây là ph?n n?i gi?a các production:
+         * - GROUP PHU ph?i d?i SINGLE IN c?a t?ng order.
+         * - SPLIT BE ph?i d?i GROUP CAN.
          *
-         * Nhưng không được check bừa theo order_id rồi lấy nhầm production sau.
-         * Phải tìm đúng previous process code theo order path.
+         * Nhung không du?c check b?a theo order_id r?i l?y nh?m production sau.
+         * Ph?i tìm dúng previous process code theo order path.
          */
         var orderIds = await ResolveOrderIdsOfProductionAsync(
-            db,
+            repo,
             currentProd.prod_id,
             ct);
 
         if (orderIds.Count == 0)
             return new ProductionDependencyCheckResult { can_start = true };
-
         var result = new ProductionDependencyCheckResult
         {
             can_start = true
@@ -225,7 +213,7 @@ public static class ProductionDependencyValidator
 
         foreach (var orderId in orderIds)
         {
-            var route = await GetOrderRouteAsync(db, orderId, ct);
+            var route = await GetOrderRouteAsync(repo, orderId, ct);
 
             if (route.Count == 0)
                 continue;
@@ -237,21 +225,21 @@ public static class ProductionDependencyValidator
 
             /*
  * FIX CHÍNH:
- * Với pure SUB, công đoạn trước đó có thể nằm trong sub_product,
- * không nằm trong tasks của order hiện tại.
+ * V?i pure SUB, công do?n tru?c dó có th? n?m trong sub_product,
+ * không n?m trong tasks c?a order hi?n t?i.
  *
- * Ví dụ:
+ * Ví d?:
  * - order route: RALO,CAT,IN,PHU,CAN,BE,DUT,DAN
  * - sub_product.product_process = RALO,CAT,IN
  * - currentProcessCode = PHU
  * - previousCode = IN
  *
- * Khi đó không được đi tìm task IN trong production hiện tại,
- * vì IN đã nằm trong bán thành phẩm kho.
+ * Khi dó không du?c di tìm task IN trong production hi?n t?i,
+ * vì IN dã n?m trong bán thành ph?m kho.
  */
             var previousSatisfiedBySubProduct =
                 await IsPreviousStageSatisfiedByExternalSubProductAsync(
-                    db,
+                    repo,
                     currentProd,
                     currentProcessCode,
                     previousCode,
@@ -262,7 +250,7 @@ public static class ProductionDependencyValidator
                 continue;
 
             var previous = await FindPreviousStageForOrderAsync(
-                db,
+                repo,
                 orderId,
                 previousCode,
                 ct);
@@ -284,7 +272,7 @@ public static class ProductionDependencyValidator
                     previous_task_id = previous?.task_id,
                     previous_task_status = previous?.status,
                     message =
-                        $"Order {orderId}: công đoạn {taskId} chưa được bắt đầu vì công đoạn trước đó {previous?.task_id} chưa Finished."
+                        $"Order {orderId}: công do?n {taskId} chua du?c b?t d?u vì công do?n tru?c dó {previous?.task_id} chua Finished."
                 });
             }
         }
@@ -293,7 +281,7 @@ public static class ProductionDependencyValidator
     }
 
     private static async Task<bool> IsPureExternalSubProductionAsync(
-    AppDbContext db,
+    IProductionExecutionRepository repo,
     production prod,
     CancellationToken ct)
     {
@@ -309,52 +297,49 @@ public static class ProductionDependencyValidator
             return false;
 
         /*
-         * Pure SUB: dùng hoàn toàn bán thành phẩm.
-         * Nếu nvl_qty > 0 thì không coi là pure SUB.
+         * Pure SUB: dùng hoàn toàn bán thành ph?m.
+         * N?u nvl_qty > 0 thì không coi là pure SUB.
          */
         if (prod.nvl_qty > 0)
             return false;
 
         /*
-         * Chỉ cần sub_product tồn tại.
-         * Không check quantity tại đây vì lúc duyệt method có thể đã xuất/giữ BTP,
-         * quantity trong kho có thể đã giảm sau khi tạo phiếu xuất.
+         * Ch? c?n sub_product t?n t?i.
+         * Không check quantity t?i dây vì lúc duy?t method có th? dã xu?t/gi? BTP,
+         * quantity trong kho có th? dã gi?m sau khi t?o phi?u xu?t.
          */
-        var subExists = await db.sub_products
-            .AsNoTracking()
-            .AnyAsync(x => x.id == prod.sub_product_id.Value, ct);
+        var subExists = await repo.SubProductExistsAsync(prod.sub_product_id.Value, ct);
 
         return subExists;
     }
-
     private static async Task<bool> IsPreviousStageSatisfiedByExternalSubProductAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         production currentProd,
         string currentProcessCode,
         string previousProcessCode,
         IReadOnlyList<string> orderRouteCodes,
         CancellationToken ct)
     {
-        if (!await IsPureExternalSubProductionAsync(db, currentProd, ct))
+        if (!await IsPureExternalSubProductionAsync(repo, currentProd, ct))
             return false;
 
         if (!currentProd.sub_product_id.HasValue || currentProd.sub_product_id.Value <= 0)
             return false;
 
         var subCodes = await GetSubProductProcessCodesAsync(
-            db,
+            repo,
             currentProd.sub_product_id.Value,
             ct);
 
         /*
-         * Nếu không đọc được product_process của sub_product,
+         * N?u không d?c du?c product_process c?a sub_product,
          * fallback an toàn:
-         * - chỉ bỏ qua previous khi current task là task đầu tiên của production SUB.
+         * - ch? b? qua previous khi current task là task d?u tiên c?a production SUB.
          */
         if (subCodes.Count == 0)
         {
             return await IsFirstTaskOfProductionAsync(
-                db,
+                repo,
                 currentProd.prod_id,
                 currentProcessCode,
                 ct);
@@ -364,27 +349,27 @@ public static class ProductionDependencyValidator
         var curr = Norm(currentProcessCode);
 
         /*
-         * previousCode phải thật sự nằm trong sub_product.
-         * Ví dụ sub_product = RALO,CAT,IN thì previous IN được xem là đã có.
+         * previousCode ph?i th?t s? n?m trong sub_product.
+         * Ví d? sub_product = RALO,CAT,IN thì previous IN du?c xem là dã có.
          */
         if (!subCodes.Contains(prev, StringComparer.OrdinalIgnoreCase))
             return false;
 
         /*
-         * currentCode không nên nằm trong sub_product nữa.
-         * Nếu current cũng nằm trong sub_product thì nghĩa là đang start nhầm công đoạn
-         * mà lẽ ra đã có sẵn trong BTP.
+         * currentCode không nên n?m trong sub_product n?a.
+         * N?u current cung n?m trong sub_product thì nghia là dang start nh?m công do?n
+         * mà l? ra dã có s?n trong BTP.
          */
         if (subCodes.Contains(curr, StringComparer.OrdinalIgnoreCase))
             return false;
 
         /*
-         * Kiểm tra current phải nằm sau boundary cuối cùng của sub_product trên route order.
+         * Ki?m tra current ph?i n?m sau boundary cu?i cùng c?a sub_product trên route order.
          *
-         * Ví dụ:
+         * Ví d?:
          * route = RALO,CAT,IN,PHU,CAN,BE,DUT,DAN
          * sub  = RALO,CAT,IN
-         * current PHU nằm sau IN => OK.
+         * current PHU n?m sau IN => OK.
          */
         if (orderRouteCodes != null && orderRouteCodes.Count > 0)
         {
@@ -411,26 +396,20 @@ public static class ProductionDependencyValidator
 
         /*
          * Fallback:
-         * previous nằm trong sub_product và current không nằm trong sub_product
-         * thì xem previous đã được thỏa bởi BTP.
+         * previous n?m trong sub_product và current không n?m trong sub_product
+         * thì xem previous dã du?c th?a b?i BTP.
          */
         return true;
     }
-
     private static async Task<List<string>> GetSubProductProcessCodesAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int subProductId,
         CancellationToken ct)
     {
-        var processCsv = await db.sub_products
-            .AsNoTracking()
-            .Where(x => x.id == subProductId)
-            .Select(x => x.product_process)
-            .FirstOrDefaultAsync(ct);
+        var processCsv = await repo.GetSubProductProductProcessAsync(subProductId, ct);
 
         return ParseProcessCodes(processCsv);
     }
-
     private static List<string> ParseProcessCodes(string? csv)
     {
         if (string.IsNullOrWhiteSpace(csv))
@@ -444,21 +423,25 @@ public static class ProductionDependencyValidator
             .ToList();
     }
 
+    private static async Task<bool> IsSubHeadProductionAsync(
+        IProductionExecutionRepository repo,
+        int prodId,
+        CancellationToken ct)
+    {
+        var codes = (await GetProductionProcessCodesAsync(repo, prodId, ct))
+            .Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .ToList();
+
+        return IsSubHeadProductionByCodes(codes);
+    }
+
     private static async Task<bool> IsFirstTaskOfProductionAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int prodId,
         string currentProcessCode,
         CancellationToken ct)
     {
-        var firstCode = await (
-            from t in db.tasks.AsNoTracking()
-            join pp0 in db.product_type_processes.AsNoTracking()
-                on t.process_id equals pp0.process_id into ppj
-            from pp in ppj.DefaultIfEmpty()
-            where t.prod_id == prodId
-            orderby t.seq_num, t.task_id
-            select pp != null ? pp.process_code : t.name
-        ).FirstOrDefaultAsync(ct);
+        var firstCode = await repo.GetFirstTaskProcessCodeAsync(prodId, ct);
 
         return string.Equals(
             Norm(firstCode),
@@ -467,21 +450,21 @@ public static class ProductionDependencyValidator
     }
 
     private static async Task<ProductionDependencyCheckResult> CheckSubHeadProductionMustBeImportingAsync(
-    AppDbContext db,
-    production currentProd,
-    int currentTaskId,
-    CancellationToken ct)
+        IProductionExecutionRepository repo,
+        production currentProd,
+        int currentTaskId,
+        CancellationToken ct)
     {
         var currentCodes = await GetProductionProcessCodesAsync(
-            db,
+            repo,
             currentProd.prod_id,
             ct);
 
         /*
-         * Nếu chính production hiện tại là production đầu RALO,CAT,IN
-         * thì không tự chặn chính nó.
+         * N?u chính production hi?n t?i là production d?u RALO,CAT,IN
+         * thì không t? ch?n chính nó.
          */
-        if (IsSubHeadProductionByCodes(currentCodes))
+        if (await IsSubHeadProductionAsync(repo, currentProd.prod_id, ct))
         {
             return new ProductionDependencyCheckResult
             {
@@ -492,7 +475,7 @@ public static class ProductionDependencyValidator
         var currentMethod = Norm(currentProd.prod_method);
 
         /*
-         * NVL full process thì không cần bắt buộc production đầu SUB Importing.
+         * NVL full process thì không c?n b?t bu?c production d?u SUB Importing.
          */
         if (currentMethod != "SUB" && currentMethod != "BOTH")
         {
@@ -504,15 +487,15 @@ public static class ProductionDependencyValidator
 
         /*
          * FIX CHÍNH:
-         * Pure SUB nghĩa là order dùng bán thành phẩm đã có trong kho.
+         * Pure SUB nghia là order dùng bán thành ph?m dã có trong kho.
          *
-         * Trường hợp này KHÔNG có production đầu RALO,CAT,IN trong cùng order.
-         * Input của công đoạn đầu hiện tại, ví dụ PHU, lấy từ sub_product_id.
+         * Tru?ng h?p này KHÔNG có production d?u RALO,CAT,IN trong cùng order.
+         * Input c?a công do?n d?u hi?n t?i, ví d? PHU, l?y t? sub_product_id.
          *
-         * Vì vậy không được bắt lỗi:
-         * "không tìm thấy production đầu RALO,CAT,IN để xác nhận đầu vào SUB"
+         * Vì v?y không du?c b?t l?i:
+         * "không tìm th?y production d?u RALO,CAT,IN d? xác nh?n d?u vào SUB"
          */
-        if (await IsPureExternalSubProductionAsync(db, currentProd, ct))
+        if (await IsPureExternalSubProductionAsync(repo, currentProd, ct))
         {
             return new ProductionDependencyCheckResult
             {
@@ -521,11 +504,11 @@ public static class ProductionDependencyValidator
         }
 
         /*
-         * BOTH hoặc SUB không đủ thông tin sub_product thì vẫn giữ logic cũ:
-         * phải tìm production đầu RALO,CAT,IN để đảm bảo đầu vào cho công đoạn sau.
+         * BOTH ho?c SUB không d? thông tin sub_product thì v?n gi? logic cu:
+         * ph?i tìm production d?u RALO,CAT,IN d? d?m b?o d?u vào cho công do?n sau.
          */
         var orderIds = await ResolveOrderIdsOfProductionAsync(
-            db,
+            repo,
             currentProd.prod_id,
             ct);
 
@@ -545,7 +528,7 @@ public static class ProductionDependencyValidator
         foreach (var orderId in orderIds)
         {
             var headProductions = await FindSubHeadProductionsByOrderAsync(
-                db,
+            repo,
                 orderId,
                 excludeProdId: currentProd.prod_id,
                 ct);
@@ -558,7 +541,7 @@ public static class ProductionDependencyValidator
                     order_id = orderId,
                     current_task_id = currentTaskId,
                     message =
-                        $"Order {orderId}: không tìm thấy production đầu RALO,CAT,IN để xác nhận đầu vào SUB."
+                        $"Order {orderId}: không tìm th?y production d?u RALO,CAT,IN d? xác nh?n d?u vào SUB."
                 });
 
                 continue;
@@ -567,7 +550,7 @@ public static class ProductionDependencyValidator
             foreach (var head in headProductions)
             {
                 var allTasksFinished = await AreAllProductionTasksFinishedAsync(
-                    db,
+            repo,
                     head.prod_id,
                     ct);
 
@@ -579,7 +562,7 @@ public static class ProductionDependencyValidator
                         order_id = orderId,
                         current_task_id = currentTaskId,
                         message =
-                            $"Order {orderId}: production đầu RALO,CAT,IN chưa hoàn thành task. " +
+                            $"Order {orderId}: production d?u RALO,CAT,IN chua hoàn thành task. " +
                             $"prod_id={head.prod_id}, status={head.status}."
                     });
 
@@ -594,8 +577,8 @@ public static class ProductionDependencyValidator
                         order_id = orderId,
                         current_task_id = currentTaskId,
                         message =
-                            $"Order {orderId}: production đầu RALO,CAT,IN đã Finished task nhưng chưa chuyển Importing. " +
-                            $"Vui lòng gọi API PUT /api/Productions/mark-importing/{head.prod_id} trước khi start production sau. " +
+                            $"Order {orderId}: production d?u RALO,CAT,IN dã Finished task nhung chua chuy?n Importing. " +
+                            $"Vui lòng g?i API PUT /api/Productions/mark-importing/{head.prod_id} tru?c khi start production sau. " +
                             $"Current prod_id={head.prod_id}, status={head.status}."
                     });
                 }
@@ -615,34 +598,34 @@ public static class ProductionDependencyValidator
     }
 
     private static async Task<List<SubHeadProductionRef>> FindSubHeadProductionsByOrderAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int orderId,
         int excludeProdId,
         CancellationToken ct)
     {
-        var candidates = await db.productions
-            .AsNoTracking()
-            .Where(x =>
-                x.order_id == orderId &&
-                x.prod_id != excludeProdId &&
-                (
-                    x.status == null ||
-                    x.status.ToUpper() != "CANCELLED"
-                ))
-            .Select(x => new
-            {
-                x.prod_id,
-                x.code,
-                x.status
-            })
-            .ToListAsync(ct);
+        var candidates = await repo.GetProductionsByOrderIdExcludingAsync(orderId, excludeProdId, ct);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
         var result = new List<SubHeadProductionRef>();
 
         foreach (var p in candidates)
         {
             var codes = await GetProductionProcessCodesAsync(
-                db,
+            repo,
                 p.prod_id,
                 ct);
 
@@ -650,7 +633,7 @@ public static class ProductionDependencyValidator
              * Chỉ nhận production có actual task path thuộc RALO,CAT,IN.
              * Như vậy SPLIT BE,DUT,DAN sẽ không bị nhận nhầm dù prod_method = SUB.
              */
-            if (!IsSubHeadProductionByCodes(codes))
+            if (!IsSubHeadProductionByCodes(codes.Split(',', StringSplitOptions.RemoveEmptyEntries).ToList()))
                 continue;
 
             result.Add(new SubHeadProductionRef
@@ -665,34 +648,34 @@ public static class ProductionDependencyValidator
     }
 
     private static async Task<(bool ok, string message)> CheckInternalProductionPipelineAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         task currentTask,
         CancellationToken ct)
     {
         if (!currentTask.prod_id.HasValue)
-            return (false, "Task thiếu prod_id.");
+            return (false, "Task thi?u prod_id.");
 
         if (!currentTask.seq_num.HasValue)
-            return (false, "Task thiếu seq_num.");
+            return (false, "Task thi?u seq_num.");
 
-        var currentProdId = currentTask.prod_id.Value;
-        var currentSeq = currentTask.seq_num.Value;
 
-        var previousUnfinishedTasks = await db.tasks
-            .AsNoTracking()
-            .Include(x => x.process)
-            .Where(x =>
-                x.prod_id == currentProdId &&
-                x.task_id != currentTask.task_id &&
-                x.seq_num.HasValue &&
-                x.seq_num.Value < currentSeq &&
-                (
-                    x.status == null ||
-                    x.status.ToUpper() != "FINISHED"
-                ))
-            .OrderBy(x => x.seq_num)
-            .ThenBy(x => x.task_id)
-            .ToListAsync(ct);
+
+
+        var previousUnfinishedTasks = await repo.GetUnfinishedPreviousTasksAsync(currentTask, ct);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
         if (previousUnfinishedTasks.Count == 0)
             return (true, "");
@@ -700,148 +683,40 @@ public static class ProductionDependencyValidator
         var first = previousUnfinishedTasks.First();
 
         return (false,
-            $"Công đoạn trước trong cùng production chưa Finished: " +
+            $"Công do?n tru?c trong cùng production chua Finished: " +
             $"{first.process?.process_code ?? first.name}, " +
             $"task_id={first.task_id}, status={first.status}");
     }
 
-    private sealed class PreviousStageTaskRef
-    {
-        public int? task_id { get; init; }
 
-        public int? prod_id { get; init; }
 
-        public string? prod_kind { get; init; }
 
-        public string? process_code { get; init; }
 
-        public string? status { get; init; }
 
-        public DateTime? end_time { get; init; }
 
-        public DateTime? created_at { get; init; }
-    }
+
+
+
+
+
+
+
+
+
+
 
     private static async Task<PreviousStageTaskRef?> FindPreviousStageForOrderAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int orderId,
         string previousProcessCode,
         CancellationToken ct)
     {
-        var previousCode = Norm(previousProcessCode);
 
-        /*
-         * 1. Tìm task trực tiếp trong production có order_id.
-         * Ví dụ:
-         * - SINGLE RALO,CAT,IN của order.
-         * - SPLIT BE,DUT,DAN của order.
-         */
-        var directTasks = await (
-            from t in db.tasks.AsNoTracking()
-
-            join p in db.productions.AsNoTracking()
-                on t.prod_id equals p.prod_id
-
-            join pp0 in db.product_type_processes.AsNoTracking()
-                on t.process_id equals pp0.process_id into ppj
-            from pp in ppj.DefaultIfEmpty()
-
-            where p.order_id == orderId
-                  && (
-                        p.status == null ||
-                        p.status.ToUpper() != "CANCELLED"
-                     )
-
-            select new PreviousStageTaskRef
-            {
-                task_id = t.task_id,
-                prod_id = p.prod_id,
-                prod_kind = p.prod_kind,
-                process_code = pp != null ? pp.process_code : null,
-                status = t.status,
-                end_time = t.end_time,
-                created_at = p.created_at
-            }
-        ).ToListAsync(ct);
-
-        var matchedDirect = PickBestPreviousStage(
-            directTasks,
-            previousCode);
-
-        if (matchedDirect != null)
-            return matchedDirect;
-
-        /*
-         * 2. Tìm task trong GROUP thông qua task_links.
-         * Vì GROUP không có order_id trực tiếp trong bảng productions,
-         * nên bắt buộc phải đi qua task_links/order_id.
-         *
-         * Đây là phần giúp SPLIT BE tìm được CAN của GROUP PHU,CAN.
-         */
-        var linkedGroupTasks = await (
-            from tl in db.task_links.AsNoTracking()
-
-            join gt in db.tasks.AsNoTracking()
-                on tl.group_task_id equals gt.task_id
-
-            join gp in db.productions.AsNoTracking()
-                on tl.group_prod_id equals gp.prod_id
-
-            join pp0 in db.product_type_processes.AsNoTracking()
-                on gt.process_id equals pp0.process_id into ppj
-            from pp in ppj.DefaultIfEmpty()
-
-            where tl.order_id == orderId
-                  && (
-                        tl.status == null ||
-                        tl.status.ToUpper() != "CANCELLED"
-                     )
-                  && (
-                        gp.status == null ||
-                        gp.status.ToUpper() != "CANCELLED"
-                     )
-
-            select new PreviousStageTaskRef
-            {
-                task_id = gt.task_id,
-                prod_id = gp.prod_id,
-                prod_kind = gp.prod_kind,
-                process_code = pp != null ? pp.process_code : tl.process_code,
-                status = gt.status,
-                end_time = gt.end_time,
-                created_at = gp.created_at
-            }
-        ).ToListAsync(ct);
-
-        var matchedGroup = PickBestPreviousStage(
-            linkedGroupTasks,
-            previousCode);
-
-        if (matchedGroup != null)
-            return matchedGroup;
-
-        /*
-         * 3. Fallback theo task_qtys.
-         * Dùng khi group task đã finish và có allocation output cho từng order.
-         */
-        var qtyRows = await db.task_qtys
-            .AsNoTracking()
-            .Where(x => x.order_id == orderId)
-            .Select(x => new PreviousStageTaskRef
-            {
-                task_id = x.group_task_id,
-                prod_id = null,
-                prod_kind = "GROUP_QTY",
-                process_code = x.process_code,
-                status = "Finished",
-                end_time = x.created_at,
-                created_at = x.created_at
-            })
-            .ToListAsync(ct);
+        var candidates = await repo.GetPreviousStageCandidateTasksAsync(orderId, ct);
 
         return PickBestPreviousStage(
-            qtyRows,
-            previousCode);
+            candidates,
+            previousProcessCode);
     }
 
     private static PreviousStageTaskRef? PickBestPreviousStage(
@@ -862,20 +737,20 @@ public static class ProductionDependencyValidator
     }
 
     private static async Task<List<int>> ResolveOrderIdsOfProductionAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int prodId,
         CancellationToken ct)
     {
-        var prod = await db.productions
-            .AsNoTracking()
-            .Where(x => x.prod_id == prodId)
-            .Select(x => new
-            {
-                x.prod_id,
-                x.order_id,
-                x.prod_kind
-            })
-            .FirstOrDefaultAsync(ct);
+        var prod = await repo.GetProductionSummaryByIdAsync(prodId, ct);
+
+
+
+
+
+
+
+
+
 
         if (prod == null)
             return new List<int>();
@@ -885,58 +760,45 @@ public static class ProductionDependencyValidator
 
         /*
          * GROUP không có order_id.
-         * Lấy member order từ prod_orders.
+         * L?y member order t? prod_orders.
          */
-        return await db.prod_orders
-            .AsNoTracking()
-            .Where(x =>
-                x.prod_id == prodId &&
-                x.status == "Active")
-            .Select(x => x.order_id)
-            .Distinct()
-            .OrderBy(x => x)
-            .ToListAsync(ct);
+        return await repo.GetProdOrderOrderIdsAsync(prodId, ct);
     }
 
+
+
+
+
+
+
+
+
     private static async Task<List<string>> GetOrderRouteAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int orderId,
         CancellationToken ct)
     {
-        var processCsv = await db.order_items
-            .AsNoTracking()
-            .Where(x => x.order_id == orderId)
-            .OrderBy(x => x.item_id)
-            .Select(x => x.production_process)
-            .FirstOrDefaultAsync(ct);
-
-        return ParseCodes(processCsv);
+        return ParseCodes(await repo.GetFirstOrderItemProcessAsync(orderId, ct));
     }
 
-    private static async Task<List<string>> GetProductionProcessCodesAsync(
-        AppDbContext db,
+
+
+
+
+
+
+
+    private static async Task<string> GetProductionProcessCodesAsync(
+        IProductionExecutionRepository repo,
         int prodId,
         CancellationToken ct)
     {
-        var rows = await (
-            from t in db.tasks.AsNoTracking()
+        var rows = await repo.GetProductionProcessCodesAsync(prodId, ct);
 
-            join pp0 in db.product_type_processes.AsNoTracking()
-                on t.process_id equals pp0.process_id into ppj
-            from pp in ppj.DefaultIfEmpty()
-
-            where t.prod_id == prodId
-
-            orderby t.seq_num, t.task_id
-
-            select pp != null ? pp.process_code : null
-        ).ToListAsync(ct);
-
-        return rows
+        return string.Join(",", rows
             .Select(Norm)
             .Where(x => !string.IsNullOrWhiteSpace(x))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+            .Distinct(StringComparer.OrdinalIgnoreCase));
     }
 
     private static bool IsSubHeadProductionByCodes(List<string> codes)
@@ -945,13 +807,13 @@ public static class ProductionDependencyValidator
             return false;
 
         /*
-         * Production đầu SUB có path chỉ nằm trong RALO,CAT,IN.
-         * Ví dụ hợp lệ:
+         * Production d?u SUB có path ch? n?m trong RALO,CAT,IN.
+         * Ví d? h?p l?:
          * - RALO,CAT,IN
          * - RALO,IN
          * - IN
          *
-         * Không hợp lệ:
+         * Không h?p l?:
          * - BE,DUT,DAN
          * - PHU,CAN
          */
@@ -959,19 +821,19 @@ public static class ProductionDependencyValidator
     }
 
     private static async Task<bool> AreAllProductionTasksFinishedAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int prodId,
         CancellationToken ct)
     {
-        var tasks = await db.tasks
-            .AsNoTracking()
-            .Where(x => x.prod_id == prodId)
-            .Select(x => new
-            {
-                x.status,
-                x.end_time
-            })
-            .ToListAsync(ct);
+        var tasks = await repo.GetProductionTaskSummaryAsync(prodId, ct);
+
+
+
+
+
+
+
+
 
         if (tasks.Count == 0)
             return false;

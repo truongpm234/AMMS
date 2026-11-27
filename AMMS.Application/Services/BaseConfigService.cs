@@ -26,6 +26,11 @@ namespace AMMS.Application.Services
             return await _repo.GetPaymentTermsAsync(ct);
         }
 
+        public async Task<GroupingConfig> GetGroupingAsync(CancellationToken ct = default)
+        {
+            return await _repo.GetGroupingAsync(ct);
+        }
+
         public async Task UpdateAsync(UpdateEstimateBaseConfigRequest dto, CancellationToken ct)
         {
             await _repo.UpdateAsync(dto, ct);

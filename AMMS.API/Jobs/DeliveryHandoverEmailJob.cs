@@ -1,26 +1,24 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
-using AMMS.Infrastructure.Entities;
+using AMMS.Infrastructure.Interfaces;
 using Hangfire;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.API.Jobs
 {
     public sealed class DeliveryHandoverEmailJob
     {
-        private readonly AppDbContext _db;
+        private readonly IBackgroundJobRepository _jobRepo;
         private readonly IConfiguration _config;
         private readonly IEmailService _emailService;
         private readonly ILogger<DeliveryHandoverEmailJob> _logger;
 
         public DeliveryHandoverEmailJob(
-            AppDbContext db,
+            IBackgroundJobRepository jobRepo,
             IConfiguration config,
             IEmailService emailService,
             ILogger<DeliveryHandoverEmailJob> logger)
         {
-            _db = db;
+            _jobRepo = jobRepo;
             _config = config;
             _emailService = emailService;
             _logger = logger;
@@ -34,9 +32,7 @@ namespace AMMS.API.Jobs
                 "[DeliveryHandoverEmailJob] Start. orderId={OrderId}",
                 orderId);
 
-            var ord = await _db.orders
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+            var ord = await _jobRepo.GetOrderNoTrackingAsync(orderId, ct);
 
             if (ord == null)
             {
@@ -46,11 +42,7 @@ namespace AMMS.API.Jobs
                 return;
             }
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderByDescending(x => x.order_request_id)
-                .FirstOrDefaultAsync(ct);
+            var req = await _jobRepo.GetRequestNoTrackingByOrderIdAsync(orderId, ct);
 
             if (req == null)
             {
@@ -68,26 +60,12 @@ namespace AMMS.API.Jobs
                 return;
             }
 
-            var prod = await ResolveProductionForDeliveryEmailAsync(orderId, ct);
+            var prod = await _jobRepo.GetProductionForDeliveryEmailAsync(orderId, ct);
 
-            cost_estimate? est = null;
-
-            if (req.accepted_estimate_id.HasValue && req.accepted_estimate_id.Value > 0)
-            {
-                est = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x =>
-                        x.estimate_id == req.accepted_estimate_id.Value &&
-                        x.order_request_id == req.order_request_id,
-                        ct);
-            }
-
-            est ??= await _db.cost_estimates
-                .AsNoTracking()
-                .Where(x => x.order_request_id == req.order_request_id)
-                .OrderByDescending(x => x.is_active)
-                .ThenByDescending(x => x.estimate_id)
-                .FirstOrDefaultAsync(ct);
+            var est = await _jobRepo.GetAcceptedOrLatestEstimateByRequestAsync(
+                req.order_request_id,
+                req.accepted_estimate_id,
+                ct);
 
             var isDelivery =
                 string.Equals(ord.status, "Delivery", StringComparison.OrdinalIgnoreCase) ||
@@ -130,61 +108,6 @@ namespace AMMS.API.Jobs
                 req.customer_email);
         }
 
-        private async Task<production?> ResolveProductionForDeliveryEmailAsync(
-    int orderId,
-    CancellationToken ct)
-        {
-            var linkedProdRows = await _db.prod_orders
-                .AsNoTracking()
-                .Where(x =>
-                    x.order_id == orderId &&
-                    (
-                        x.status == null ||
-                        x.status.ToUpper() != "CANCELLED"
-                    ))
-                .Select(x => new
-                {
-                    x.prod_id,
-                    x.single_prod_id
-                })
-                .ToListAsync(ct);
-
-            var linkedProdIds = linkedProdRows
-                .Select(x => x.prod_id)
-                .Concat(
-                    linkedProdRows
-                        .Where(x => x.single_prod_id.HasValue)
-                        .Select(x => x.single_prod_id!.Value)
-                )
-                .Distinct()
-                .ToList();
-
-            var candidates = await _db.productions
-                .AsNoTracking()
-                .Where(x =>
-                    (
-                        x.order_id.HasValue &&
-                        x.order_id.Value == orderId
-                    )
-                    ||
-                    linkedProdIds.Contains(x.prod_id))
-                .ToListAsync(ct);
-
-            if (candidates.Count == 0)
-                return null;
-
-            /*
-             * Quan trọng:
-             * Không dùng string.Equals(..., StringComparison.OrdinalIgnoreCase)
-             * trong IQueryable.
-             * Đã ToListAsync rồi nên đoạn dưới chạy trong memory, an toàn.
-             */
-            return candidates
-                .OrderByDescending(x => IsDeliveryStatus(x.status))
-                .ThenByDescending(x => x.prod_id)
-                .FirstOrDefault();
-        }
-
         private static bool IsDeliveryStatus(string? status)
         {
             return string.Equals(
@@ -193,29 +116,5 @@ namespace AMMS.API.Jobs
                 StringComparison.OrdinalIgnoreCase);
         }
 
-        private async Task<cost_estimate?> ResolveEstimateAsync(
-            order_request req,
-            CancellationToken ct)
-        {
-            if (req.accepted_estimate_id.HasValue && req.accepted_estimate_id.Value > 0)
-            {
-                var accepted = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x =>
-                        x.estimate_id == req.accepted_estimate_id.Value &&
-                        x.order_request_id == req.order_request_id,
-                        ct);
-
-                if (accepted != null)
-                    return accepted;
-            }
-
-            return await _db.cost_estimates
-                .AsNoTracking()
-                .Where(x => x.order_request_id == req.order_request_id)
-                .OrderByDescending(x => x.is_active)
-                .ThenByDescending(x => x.estimate_id)
-                .FirstOrDefaultAsync(ct);
-        }
     }
 }

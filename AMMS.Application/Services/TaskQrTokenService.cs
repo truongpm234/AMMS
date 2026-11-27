@@ -113,9 +113,7 @@ namespace AMMS.Application.Services
             Buffer.BlockCopy(sig, 0, raw, envelope.Length, sig.Length);
 
             /*
-             * FIX:
-             * Trước đây dùng Base32 nên token dài hơn.
-             * Bây giờ dùng Base36: chỉ A-Z + 0-9, không ký tự đặc biệt.
+             * Dùng Base36: chỉ A-Z + 0-9, không ký tự đặc biệt.
              */
             return Base36Encode(raw);
         }

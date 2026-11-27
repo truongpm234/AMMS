@@ -1,19 +1,15 @@
-﻿using AMMS.Infrastructure.DBContext;
-using AMMS.Infrastructure.Entities;
+﻿using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Repositories;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.Application.Services
 {
     public class NotificationService
     {
         private readonly NotificationsRepository _notiRepo;
-        private readonly AppDbContext _db;
 
-        public NotificationService(NotificationsRepository repo, AppDbContext db)
+        public NotificationService(NotificationsRepository repo)
         {
             _notiRepo = repo;
-            _db = db;
         }
 
         public async Task<List<notification>> GetNotiByRoleId(int id)
@@ -45,29 +41,7 @@ namespace AMMS.Application.Services
 
         public async Task<bool> MarkAllAsRead(int role_id, int? user_id)
         {
-            // Lấy query danh sách thông báo chưa đọc dựa theo role_id (giống API GetNotiByRoleId)
-            var query = _db.notifications.Where(n => n.RoleId == role_id && n.IsCheck == false);
-
-            // Nếu có user_id (trường hợp của role consultant) thì lọc thêm
-            if (user_id.HasValue)
-            {
-                query = query.Where(n => n.UserId == user_id.Value);
-            }
-
-            var unreadNotis = await query.ToListAsync();
-
-            if (!unreadNotis.Any()) return false;
-
-            // Đổi toàn bộ trạng thái thành đã đọc
-            foreach (var noti in unreadNotis)
-            {
-                noti.IsCheck = true;
-            }
-
-            _db.notifications.UpdateRange(unreadNotis);
-            await _db.SaveChangesAsync();
-
-            return true;
+            return await _notiRepo.MarkAllAsReadAsync(role_id, user_id);
         }
 
     }

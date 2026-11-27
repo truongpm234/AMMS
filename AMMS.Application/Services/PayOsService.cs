@@ -1,5 +1,5 @@
 ﻿using AMMS.Application.Interfaces;
-using AMMS.Shared.DTOs.Exceptions.AMMS.Application.Exceptions;
+using AMMS.Shared.DTOs.Exceptions;
 using AMMS.Shared.DTOs.PayOS;
 using Microsoft.Extensions.Options;
 using System.Net.Http.Json;

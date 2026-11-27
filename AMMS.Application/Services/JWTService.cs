@@ -20,11 +20,22 @@ namespace AMMS.Application.Services
 
         public string GenerateToken(int userId, int? roleId)
         {
+            // roleid luôn là số hợp lệ vì mọi policy phân quyền dựa vào claim này.
+            // null hoặc <= 0 quy về "0" (không khớp policy nào).
+            var roleIdValue = roleId.HasValue && roleId.Value > 0
+                ? roleId.Value.ToString()
+                : "0";
+
+            if (roleIdValue == "0")
+            {
+                Console.WriteLine($"[JWT] CẢNH BÁO: user {userId} không có role_id hợp lệ (roleId={roleId}). Token sẽ không qua được policy nào.");
+            }
+
             var claims = new[]
             {
             new Claim("user_id", userId.ToString()),
             new Claim(ClaimTypes.NameIdentifier, userId.ToString()),
-            new Claim("roleid", roleId.ToString()),
+            new Claim("roleid", roleIdValue),
             new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
         };
 
@@ -52,13 +63,24 @@ namespace AMMS.Application.Services
             var user = await _userService.GetUserForGoogleAuth(email, name);
             if (user == null)
                 throw new InvalidOperationException("Google user not found or cannot be created.");
+
+            // Đảm bảo roleid luôn có giá trị hợp lệ (xem ghi chú ở GenerateToken)
+            var googleRoleIdValue = user.role_id > 0
+                ? user.role_id.ToString()
+                : "0";
+
+            if (googleRoleIdValue == "0")
+            {
+                Console.WriteLine($"[JWT] CẢNH BÁO: Google user {user.user_id} không có role_id hợp lệ.");
+            }
+
             var claims = new[]
             {
                  new Claim("user_id", user.user_id.ToString()),
                  new Claim(ClaimTypes.NameIdentifier, user.user_id.ToString()),
                  new Claim(ClaimTypes.Email, email),
                  new Claim(ClaimTypes.Name, name),
-                 new Claim("roleid", user.role_id.ToString()),
+                 new Claim("roleid", googleRoleIdValue),
                  new Claim("GoogleId", googleId),
                  new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
             };

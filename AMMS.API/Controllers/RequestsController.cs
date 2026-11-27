@@ -2,7 +2,6 @@
 using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
 using AMMS.Application.Services;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Email;
@@ -33,7 +32,7 @@ namespace AMMS.API.Controllers
         private readonly IPaymentsService _paymentService;
         private readonly IProductionSchedulingService _schedulingService;
         private readonly IBackgroundJobClient _backgroundJobClient;
-        private readonly AppDbContext _db;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
         private readonly ISmsOtpService _smsOtp;
         private readonly IConfiguration _config;
         private readonly IPayOsService _payos;
@@ -50,7 +49,7 @@ namespace AMMS.API.Controllers
     IRequestService service,
     IDealService dealService,
     IPaymentsService paymentService,
-    AppDbContext db,
+    IProductionExecutionRepository productionExecutionRepo,
     IProductionSchedulingService schedulingService,
     ISmsOtpService smsOtp,
     IConfiguration config,
@@ -65,7 +64,7 @@ namespace AMMS.API.Controllers
             _service = service;
             _dealService = dealService;
             _paymentService = paymentService;
-            _db = db;
+            _productionExecutionRepo = productionExecutionRepo;
             _schedulingService = schedulingService;
             _smsOtp = smsOtp;
             _config = config;
@@ -154,12 +153,12 @@ namespace AMMS.API.Controllers
         [HttpGet("get-cost-estimate/{order_id}")]
         public async Task<ActionResult<cost_estimate>> GetCostEstimateByOrderId(int order_id)
         {
-            var order_req_id = await _db.order_requests.FirstOrDefaultAsync(o => o.order_id == order_id);
+            var order_req_id = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(order_id, CancellationToken.None);
             if (order_req_id == null)
             {
                 return NotFound("Không tìm thấy đơn hàng");
             }
-            var res = await _db.cost_estimates.FirstOrDefaultAsync(c => c.order_request_id == order_req_id.order_request_id && c.is_active == true);
+            var res = await _productionExecutionRepo.GetActiveEstimateByRequestIdAsync(order_req_id.order_request_id);
             return Ok(res);
         }
 
@@ -168,6 +167,104 @@ namespace AMMS.API.Controllers
         {
             var result = await _service.GetPagedAsync(page, pageSize);
             return Ok(result);
+        }
+
+        /// <summary>
+        /// Trả về báo giá đang active kèm thông tin cần để cọc.
+        /// Cho FE pre-check "báo giá hết hạn" trước khi khách bấm thanh toán,
+        /// thay cho việc gọi full-data-by-request_id + GET /{id}.
+        /// </summary>
+        [HttpGet("{request_id:int}/active-deposit-info")]
+        [ProducesResponseType(typeof(ActiveDepositInfoDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public async Task<IActionResult> GetActiveDepositInfo(
+            int request_id,
+            [FromServices] IPaymentRepository paymentRepo,
+            CancellationToken ct)
+        {
+            var req = await _service.GetByIdAsync(request_id);
+            if (req == null)
+                return NotFound(new { message = "Order request not found" });
+
+            // Đếm số bản active — BE KHÔNG có ràng buộc DB chỉ 1 bản active/request,
+            // nên trả về cho FE biết nếu dữ liệu bất thường.
+            var activeCount = await paymentRepo.CountActiveEstimatesAsync(request_id, ct);
+
+            // GetLatestEstimateForPaymentAsync: OrderByDescending(is_active) -> ưu tiên bản active.
+            var est = await paymentRepo.GetLatestEstimateForPaymentAsync(request_id, ct);
+
+            var dto = new ActiveDepositInfoDto
+            {
+                request_id = request_id,
+                process_status = req.process_status,
+                active_estimate_count = activeCount,
+                quote_expires_at = req.quote_expires_at
+            };
+
+            if (est == null || !est.is_active)
+            {
+                dto.estimate_id = 0;
+                dto.can_deposit = false;
+                dto.reason = "not_active_estimate";
+                dto.message = "Không có báo giá đang hiệu lực cho yêu cầu này.";
+                return Ok(dto);
+            }
+
+            dto.estimate_id = est.estimate_id;
+            dto.deposit_amount = est.deposit_amount;
+            dto.final_total_cost = est.final_total_cost;
+            dto.quote_id = await paymentRepo.GetQuoteIdByRequestAndEstimateAsync(
+                request_id, est.estimate_id, ct);
+
+            // Dùng lại đúng luật của payos-deposit để can_deposit khớp 100% với hành vi thật.
+            var now = AppTime.NowVnUnspecified();
+
+            if (string.Equals(req.process_status, "Rejected", StringComparison.OrdinalIgnoreCase))
+            {
+                dto.can_deposit = false;
+                dto.reason = "request_rejected";
+                dto.message = "Yêu cầu đã bị từ chối, không thể thanh toán.";
+                return Ok(dto);
+            }
+
+            if (string.Equals(req.process_status, "Cancel", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(req.process_status, "Cancelled", StringComparison.OrdinalIgnoreCase))
+            {
+                dto.can_deposit = false;
+                dto.reason = "request_cancelled";
+                dto.message = "Yêu cầu đã bị huỷ, không thể thanh toán.";
+                return Ok(dto);
+            }
+
+            if (!IsPayableStatus(req.process_status))
+            {
+                // Accepted/Paid/Completed... -> đã cọc hoặc đã xong, không tạo link mới.
+                dto.can_deposit = false;
+                dto.reason = "wrong_status";
+                dto.message = $"Yêu cầu đang ở trạng thái '{req.process_status}', không thể tạo thanh toán cọc.";
+                return Ok(dto);
+            }
+
+            if (!req.quote_expires_at.HasValue)
+            {
+                dto.can_deposit = false;
+                dto.reason = "quote_not_initialized";
+                dto.message = "Chưa khởi tạo hạn thanh toán cho báo giá.";
+                return Ok(dto);
+            }
+
+            if (now > req.quote_expires_at.Value)
+            {
+                dto.can_deposit = false;
+                dto.reason = "quote_expired";
+                dto.message = $"Báo giá đã hết hạn lúc {req.quote_expires_at:yyyy-MM-dd HH:mm:ss}.";
+                return Ok(dto);
+            }
+
+            dto.can_deposit = true;
+            dto.reason = null;
+            dto.message = null;
+            return Ok(dto);
         }
 
         [HttpGet("get-by-order-id/{orderId}")]
@@ -258,7 +355,8 @@ namespace AMMS.API.Controllers
 
             if (string.Equals(req.process_status, "Rejected", StringComparison.OrdinalIgnoreCase))
             {
-                var fe = "https://sep490-fe.vercel.app";
+                // Domain FE lấy từ config, không hard-code.
+                var fe = GetFrontendBaseUrl();
                 return Redirect($"{fe}/deal-invalid?orderRequestId={orderRequestId}&reason=rejected");
             }
 
@@ -280,6 +378,8 @@ namespace AMMS.API.Controllers
 
         [AllowAnonymous]
         [HttpGet("payos/status-by-request-id")]
+        [ProducesResponseType(typeof(PayOsStatusByRequestIdResponse), StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> CheckPayOsStatus(
     [FromQuery] int request_id,
     [FromQuery] int estimate_id,
@@ -307,9 +407,7 @@ namespace AMMS.API.Controllers
                 });
             }
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_request_id == request_id, ct);
+            var req = await _productionExecutionRepo.GetRequestByIdAsync(request_id, ct);
 
             var resolvedEstimateId = latest.estimate_id ?? estimate_id;
             var resolvedQuoteId = latest.quote_id ?? quote_id;
@@ -411,8 +509,7 @@ namespace AMMS.API.Controllers
     int? quoteId,
     CancellationToken ct)
         {
-            var req = await _db.order_requests
-                .FirstOrDefaultAsync(x => x.order_request_id == requestId, ct);
+            var req = await _productionExecutionRepo.GetRequestByIdAsync(requestId, ct);
 
             if (req == null)
                 return;
@@ -435,7 +532,7 @@ namespace AMMS.API.Controllers
 
             await _hub.Clients.Group(RealtimeGroups.ByRole("consultant")).SendAsync("accepted", new { message = $"Yêu cầu #{req.order_request_id} đã được đặt cọc", id = req.order_request_id });
             await _notiService.CreateNotfi(2, $"Yêu cầu #{req.order_request_id} đã được đặt cọc", req.assigned_consultant, req.order_request_id, "accepted");
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
         }
 
@@ -528,6 +625,9 @@ namespace AMMS.API.Controllers
         }
 
 
+        // PayOS redirect là top-level navigation, không mang header Authorization.
+        // Thiếu [AllowAnonymous] sẽ 401 và chặn luồng thanh toán.
+        [AllowAnonymous]
         [HttpGet("payos/return")]
         public async Task<IActionResult> PayOsReturn(
     [FromQuery(Name = "order_code")] long? orderCode,
@@ -535,7 +635,7 @@ namespace AMMS.API.Controllers
     [FromServices] IPaymentRepository paymentRepo,
     CancellationToken ct)
         {
-            var fe = _config["Deal:BaseUrlFe"];
+            var fe = GetFrontendBaseUrl();
 
             try
             {
@@ -558,26 +658,46 @@ namespace AMMS.API.Controllers
                 if (req == null)
                     return Redirect($"{fe}/payment-result?payos=request_not_found&orderCode={oc}");
 
+                // Chỉ tin PayOS API. Không tin ?status từ query vì ai cũng gọi được endpoint này.
                 var paidByQuery =
                     string.Equals(status, "PAID", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(status, "SUCCESS", StringComparison.OrdinalIgnoreCase);
 
                 PayOsResultDto? info = null;
+                var payOsApiReachable = true;
                 try
                 {
                     info = await HttpContext.RequestServices
                         .GetRequiredService<IPayOsService>()
                         .GetPaymentLinkInformationAsync(oc, ct);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    payOsApiReachable = false;
+                    _logger.LogWarning(ex,
+                        "PayOsReturn: cannot call PayOS API. OrderCode={OrderCode}. Query will NOT be trusted.", oc);
                 }
 
                 var paidByApi =
                     string.Equals(info?.status, "PAID", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(info?.status, "SUCCESS", StringComparison.OrdinalIgnoreCase);
 
-                var isPaid = paidByApi || paidByQuery;
+                // Nguồn xác thực duy nhất = PayOS API.
+                // Ngoại lệ duy nhất: DB đã có row PAID từ webhook (xử lý idempotent, không tạo mới).
+                var alreadyPaidInDb =
+                    string.Equals(payment.status, "PAID", StringComparison.OrdinalIgnoreCase);
+
+                // Không dùng paidByQuery ở đây — nguồn xác thực duy nhất là PayOS API + DB.
+                var isPaid = PayOsReturnDecision.IsPaid(paidByApi, alreadyPaidInDb);
+
+                if (PayOsReturnDecision.ShouldWarnAboutUnverifiedQuery(paidByQuery, isPaid))
+                {
+                    // PayOS chưa xác nhận -> KHÔNG ghi nhận thanh toán, chỉ log để điều tra.
+                    _logger.LogWarning(
+                        "PayOsReturn: query says PAID but PayOS API does not confirm. " +
+                        "OrderCode={OrderCode}, ApiReachable={ApiReachable}, ApiStatus={ApiStatus}",
+                        oc, payOsApiReachable, info?.status);
+                }
 
                 if (isPaid)
                 {
@@ -607,11 +727,33 @@ namespace AMMS.API.Controllers
             }
         }
 
+        // PayOS redirect không mang header Authorization; domain FE lấy từ config.
+        [AllowAnonymous]
         [HttpGet("payos/cancel")]
         public IActionResult PayOsCancel([FromQuery] int orderRequestId, [FromQuery] long orderCode)
         {
-            var fe = "https://sep490-fe.vercel.app";
-            return Redirect($"{fe}");
+            var fe = GetFrontendBaseUrl();
+
+            // Huỷ thanh toán phần còn lại -> về trang thanh toán của đơn hàng.
+            if (orderRequestId > 0)
+                return Redirect($"{fe}/payment/{orderRequestId}?status=cancel&orderCode={orderCode}");
+
+            // Huỷ khi không xác định được đơn (PayOS không gửi kèm) -> trang huỷ chung.
+            return Redirect($"{fe}/reject-deal?status=cancel&orderCode={orderCode}");
+        }
+
+        /// <summary>
+        /// Domain FE lấy từ config Deal:BaseUrlFe. Fallback về domain chính thức
+        /// để không trả "https://" rỗng khi config thiếu.
+        /// </summary>
+        private string GetFrontendBaseUrl()
+        {
+            var fe = _config["Deal:BaseUrlFe"];
+
+            if (string.IsNullOrWhiteSpace(fe))
+                fe = "https://daiphuchai.vercel.app";
+
+            return fe.Trim().TrimEnd('/');
         }
 
         [AllowAnonymous]
@@ -772,8 +914,7 @@ namespace AMMS.API.Controllers
                 if (estimate_id <= 0)
                     return BadRequest(new { message = "estimate_id is required" });
 
-                var req = await _db.order_requests
-                    .FirstOrDefaultAsync(x => x.order_request_id == request_id, ct);
+                var req = await _productionExecutionRepo.GetRequestByIdAsync(request_id, ct);
 
                 if (req == null)
                     return NotFound(new { message = "Request not found" });
@@ -797,13 +938,10 @@ namespace AMMS.API.Controllers
                     });
                 }
 
-                var est = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x =>
-                        x.estimate_id == estimate_id &&
-                        x.order_request_id == request_id &&
-                        x.is_active,
-                        ct);
+                var est = await _productionExecutionRepo.GetEstimateWithTrackingForPaymentAsync(
+                    estimate_id,
+                    request_id,
+                    ct);
 
                 if (est == null)
                     return BadRequest(new { message = "Active estimate not found for this request" });
@@ -1009,14 +1147,11 @@ namespace AMMS.API.Controllers
                     }
                 }
 
-                var strategy = _db.Database.CreateExecutionStrategy();
                 int orderId = 0;
 
-                await strategy.ExecuteAsync(async () =>
+                await _productionExecutionRepo.ExecuteInTransactionAsync<object?>(async txCt =>
                 {
-                    await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                    var req = await _service.GetRequestForUpdateAsync(dto.request_id, ct);
+                    var req = await _service.GetRequestForUpdateAsync(dto.request_id, txCt);
 
                     if (req == null)
                         throw new InvalidOperationException("Order request not found");
@@ -1029,7 +1164,7 @@ namespace AMMS.API.Controllers
 
                     orderId = req.order_id.Value;
 
-                    var ord = await _db.orders.FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+                    var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(orderId, txCt);
                     if (ord == null)
                         throw new InvalidOperationException("Order not found");
 
@@ -1039,9 +1174,10 @@ namespace AMMS.API.Controllers
 
                     await _hub.Clients.Group(RealtimeGroups.ByRole("general manager")).SendAsync("confirm-layout", new { message = $"Có đơn {orderId} cần được kiểm duyệt sản xuất" });
                     await _notiService.CreateNotfi(18, $"Có đơn {orderId} cần được kiểm duyệt sản xuất", null, req.order_request_id, "Scheduled");
-                    await _db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
-                });
+                    await _productionExecutionRepo.SaveChangesAsync(txCt);
+
+                    return (object?)null;
+                }, ct);
 
                 _service.QueueRelease(orderId, autoApproveSingleMethod: true);
                 return Accepted(new
@@ -1113,25 +1249,63 @@ namespace AMMS.API.Controllers
             }
         }
         [HttpGet("notify-customer-pay")]
+        [ProducesResponseType(typeof(NotifyCustomerPayResponse), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(NotifyCustomerPayResponse), StatusCodes.Status404NotFound)]
         public async Task<IActionResult> Notification(int id)
         {
-            var res = await _db.order_requests.FirstOrDefaultAsync(o => o.order_request_id == id);
+            var res = await _productionExecutionRepo.GetRequestByIdAsync(id);
+
             if (res != null)
             {
-                if (res?.process_status == "Accepted")
+                if (res.process_status == "Accepted")
                 {
-                    //Khánh sửa signalr
-                    return Ok(new { action = "Deposited" });
+                    return Ok(new NotifyCustomerPayResponse
+                    {
+                        action = "Deposited",
+                        status = "deposit_paid",
+                        request_id = id,
+                        process_status = res.process_status,
+                        message = "Đã thanh toán tiền cọc."
+                    });
                 }
-                else if (res?.process_status == "Paid")
+
+                if (res.process_status == "Paid")
                 {
-                    //Khánh sửa signalr
-                    await _rt.Clients.Group(RealtimeGroups.ByRole("consultant")).SendAsync("paid", new { message = $"Yêu cầu {id} đã được thanh toán " });
-                    await _rt.Clients.Group(RealtimeGroups.ByRole("warehouse")).SendAsync("paid", new { message = $"Yêu cầu {id} đã được thanh toán " });
-                    return Ok(new { action = "Full paid" });
+                    await _rt.Clients.Group(RealtimeGroups.ByRole("consultant"))
+                        .SendAsync(RealtimeEvents.Paid, new { message = $"Yêu cầu {id} đã được thanh toán " });
+                    await _rt.Clients.Group(RealtimeGroups.ByRole("warehouse"))
+                        .SendAsync(RealtimeEvents.Paid, new { message = $"Yêu cầu {id} đã được thanh toán " });
+
+                    return Ok(new NotifyCustomerPayResponse
+                    {
+                        action = "Full paid",
+                        status = "full_paid",
+                        request_id = id,
+                        process_status = res.process_status,
+                        message = "Đã thanh toán toàn bộ."
+                    });
                 }
+
+                // Luôn trả JSON để FE parse được, không rơi xuống plain-text.
+                return Ok(new NotifyCustomerPayResponse
+                {
+                    action = "Unpaid",
+                    status = "not_paid",
+                    request_id = id,
+                    process_status = res.process_status,
+                    message = "Chưa thanh toán."
+                });
             }
-            return NotFound("Not payment yet");
+
+            // 404 cũng trả JSON cùng shape để FE không phải xử lý 2 định dạng.
+            return NotFound(new NotifyCustomerPayResponse
+            {
+                action = "Unpaid",
+                status = "not_paid",
+                request_id = id,
+                process_status = null,
+                message = "Not payment yet"
+            });
         }
 
         [HttpPut("confirm-importing")]
@@ -1139,15 +1313,15 @@ namespace AMMS.API.Controllers
         {
             try
             {
-                var ord = await _db.orders.FirstOrDefaultAsync(o => o.order_id == order_id);
-                var req = await _db.order_requests.FirstOrDefaultAsync(r => r.order_id == order_id);
-                var prod = await _db.productions.FirstOrDefaultAsync(p => p.order_id == order_id);
+                var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(order_id);
+                var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(order_id);
+                var prod = await _productionExecutionRepo.GetLatestProductionByOrderIdTrackingAsync(order_id);
                 if (ord != null && req != null && prod != null)
                 {
                     ord.status = "Finished";
                     req.process_status = "Finished";
                     prod.status = "Finished";
-                    await _db.SaveChangesAsync();
+                    await _productionExecutionRepo.SaveChangesAsync();
                     await _rt.Clients.Group(RealtimeGroups.ByRole("consultant")).SendAsync("importing", new { message = $"Đơn hàng {order_id} đã được nhập kho, sẵn sàng giao" });
                     await _notiService.CreateNotfi(2, $"Đơn hàng {order_id} đã được nhập kho, sẵn sàng giao", req.assigned_consultant, req.order_request_id, "Finished");
                     await _dealService.SendRemainingPaymentEmailAsync(order_id);
@@ -1164,17 +1338,17 @@ namespace AMMS.API.Controllers
         [HttpPut("customer-receive")]
         public async Task<IActionResult> ReceiveOrder(int request_id)
         {
-            var res = await _db.order_requests.FirstOrDefaultAsync(o => o.order_request_id == request_id);
+            var res = await _productionExecutionRepo.GetRequestByIdAsync(request_id);
             if (res != null)
             {
-                var ord = await _db.orders.FirstOrDefaultAsync(o => o.order_id == res.order_id);
-                var pro = await _db.productions.FirstOrDefaultAsync(p => p.order_id == res.order_id);
+                var ord = await _productionExecutionRepo.GetOrderForUpdateAsync(res.order_id.Value);
+                var pro = await _productionExecutionRepo.GetLatestProductionByOrderIdTrackingAsync(res.order_id.Value);
                 res.process_status = "Completed";
                 if (ord != null && pro != null)
                 {
                     ord.status = "Completed";
                     pro.status = "Completed";
-                    await _db.SaveChangesAsync();
+                    await _productionExecutionRepo.SaveChangesAsync();
                 }
                 return Ok("Customer confirm receive order");
             }
@@ -1209,8 +1383,7 @@ namespace AMMS.API.Controllers
             try
             {
 
-                var req = await _db.order_requests
-                    .FirstOrDefaultAsync(x => x.order_request_id == orderRequestId, ct);
+                var req = await _productionExecutionRepo.GetRequestByIdAsync(orderRequestId, ct);
 
                 if (req == null)
                     return NotFound(new { message = "Request not found" });
@@ -1224,13 +1397,7 @@ namespace AMMS.API.Controllers
                 }
 
                 // Lấy payment pending mới nhất
-                var payment = await _db.payments
-                    .Where(x =>
-                        x.order_request_id == orderRequestId &&
-                        x.provider == "PAYOS" &&
-                        x.status == "PENDING")
-                    .OrderByDescending(x => x.payment_id)
-                    .FirstOrDefaultAsync(ct);
+                var payment = await _productionExecutionRepo.GetLatestPendingPayOsPaymentByRequestIdAsync(orderRequestId, ct);
 
                 if (payment == null)
                 {
@@ -1330,7 +1497,7 @@ namespace AMMS.API.Controllers
             if (string.Equals(req.process_status, "Verified", StringComparison.OrdinalIgnoreCase))
                 req.process_status = "Waiting";
 
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
             if (!req.quote_id.HasValue || req.quote_id.Value <= 0)
                 return (false, "order_request.quote_id is missing after sync", null);
@@ -1360,12 +1527,11 @@ namespace AMMS.API.Controllers
              */
             if (inputQuoteId.HasValue && inputQuoteId.Value > 0)
             {
-                q = await _db.quotes
-                    .FirstOrDefaultAsync(x =>
-                        x.quote_id == inputQuoteId.Value &&
-                        x.order_request_id == req.order_request_id &&
-                        x.estimate_id == est.estimate_id,
-                        ct);
+                q = await _productionExecutionRepo.GetQuoteTrackingByIdRequestEstimateAsync(
+                    inputQuoteId.Value,
+                    req.order_request_id,
+                    est.estimate_id,
+                    ct);
             }
 
             /*
@@ -1375,23 +1541,20 @@ namespace AMMS.API.Controllers
                 req.quote_id.HasValue &&
                 req.quote_id.Value > 0)
             {
-                q = await _db.quotes
-                    .FirstOrDefaultAsync(x =>
-                        x.quote_id == req.quote_id.Value &&
-                        x.order_request_id == req.order_request_id &&
-                        x.estimate_id == est.estimate_id,
-                        ct);
+                q = await _productionExecutionRepo.GetQuoteTrackingByIdRequestEstimateAsync(
+                    req.quote_id.Value,
+                    req.order_request_id,
+                    est.estimate_id,
+                    ct);
             }
 
             /*
              * 3. Tìm quote theo request_id + estimate_id.
              */
-            q ??= await _db.quotes
-                .Where(x =>
-                    x.order_request_id == req.order_request_id &&
-                    x.estimate_id == est.estimate_id)
-                .OrderByDescending(x => x.quote_id)
-                .FirstOrDefaultAsync(ct);
+            q ??= await _productionExecutionRepo.GetLatestQuoteTrackingAsync(
+                req.order_request_id,
+                est.estimate_id,
+                ct);
 
             if (q != null)
                 return q;
@@ -1408,8 +1571,8 @@ namespace AMMS.API.Controllers
                 created_at = AppTime.NowVnUnspecified()
             };
 
-            await _db.quotes.AddAsync(q, ct);
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.AddQuoteAsync(q);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
 
             return q;
         }

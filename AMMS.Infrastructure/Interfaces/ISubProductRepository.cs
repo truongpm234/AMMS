@@ -23,6 +23,9 @@ namespace AMMS.Infrastructure.Interfaces
     bool? isImported = null,
     CancellationToken ct = default);
         void Remove(sub_product entity);
+        Task<List<sub_product>> GetByIdsWithProductTypeAsync(IReadOnlyCollection<int> ids, CancellationToken ct = default);
+        Task<List<sub_product>> GetPendingForImportAsync(IReadOnlyCollection<int>? ids, CancellationToken ct = default);
+        Task<List<sub_product>> GetMergeCandidatesAsync(sub_product pending, CancellationToken ct = default);
     }
 }
 

@@ -11,6 +11,7 @@
         public PlatePriceConfig PlatePrices { get; set; } = null!;
         public PaymentTermsConfig PaymentTerms { get; set; } = null!;
         public PlanningConfig Planning { get; set; } = null!;
+        public GroupingConfig Grouping { get; set; } = null!;
         public DeliveryPaymentConfig DeliveryPayment { get; set; } = null!;
     }
 

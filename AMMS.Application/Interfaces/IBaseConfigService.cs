@@ -11,6 +11,7 @@ namespace AMMS.Application.Interfaces
     {
         Task<EstimateBaseConfigDto> GetAsync(CancellationToken ct = default);
         Task<PaymentTermsConfig> GetPaymentTermsAsync(CancellationToken ct);
+        Task<GroupingConfig> GetGroupingAsync(CancellationToken ct = default);
         Task UpdateAsync(UpdateEstimateBaseConfigRequest dto, CancellationToken ct);
     }
 }

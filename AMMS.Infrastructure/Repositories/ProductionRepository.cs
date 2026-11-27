@@ -3904,8 +3904,7 @@ namespace AMMS.Infrastructure.Repositories
                     unit: "tờ");
 
                 /*
-                 * Trước đây chỉ hiện NVL phủ khi estCoatingGlueWeightKg > 0.
-                 * Với GROUP, ta cần hiện loại phủ/keo phủ lấy từ order đại diện,
+                 * Với GROUP, hiện loại phủ/keo phủ lấy từ order đại diện,
                  * dù estimatedQty có thể để 0.
                  */
                 var hasCoatingMaterial =

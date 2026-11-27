@@ -36,11 +36,73 @@ namespace AMMS.Infrastructure.Repositories
                 PlatePrices = MapPlatePrices(rows),
                 PaymentTerms = MapPaymentTerms(rows),
                 Planning = planning,
+                Grouping = MapGrouping(rows),
                 DeliveryPayment = MapDeliveryPayment(rows)
 
             };
 
             return dto;
+        }
+
+        public async Task<GroupingConfig> GetGroupingAsync(CancellationToken ct)
+        {
+            var rows = await _db.Set<estimate_config>()
+                .AsNoTracking()
+                .Where(x => x.config_group == "grouping")
+                .ToListAsync(ct);
+
+            return MapGrouping(rows);
+        }
+
+        /// <summary>
+        /// Đọc cấu hình ghép nhóm từ estimate_config (group = "grouping").
+        /// Thiếu dòng nào thì dùng default của GroupingConfig => hành vi không đổi nếu DB chưa seed.
+        /// </summary>
+        private static GroupingConfig MapGrouping(List<estimate_config> rows)
+        {
+            decimal GetNum(string key, decimal fallback)
+            {
+                var value = rows
+                    .Where(x => x.config_group == "grouping" && x.config_key == key)
+                    .OrderByDescending(x => x.updated_at)
+                    .Select(x => x.value_num)
+                    .FirstOrDefault();
+
+                return value ?? fallback;
+            }
+
+            var defaults = new GroupingConfig();
+
+            var result = new GroupingConfig
+            {
+                setup_minutes_phu = GetNum("setup_minutes_phu", defaults.setup_minutes_phu),
+                setup_minutes_can = GetNum("setup_minutes_can", defaults.setup_minutes_can),
+                setup_minutes_boi = GetNum("setup_minutes_boi", defaults.setup_minutes_boi),
+                setup_minutes_default = GetNum("setup_minutes_default", defaults.setup_minutes_default),
+
+                changeover_minutes_phu = GetNum("changeover_minutes_phu", defaults.changeover_minutes_phu),
+                changeover_minutes_can = GetNum("changeover_minutes_can", defaults.changeover_minutes_can),
+                changeover_minutes_boi = GetNum("changeover_minutes_boi", defaults.changeover_minutes_boi),
+                changeover_minutes_default = GetNum("changeover_minutes_default", defaults.changeover_minutes_default),
+
+                max_orders_per_group_batch = (int)GetNum(
+                    "max_orders_per_group_batch",
+                    defaults.max_orders_per_group_batch)
+            };
+
+            // Chặn giá trị vô lý (admin nhập tay)
+            if (result.setup_minutes_phu < 0) result.setup_minutes_phu = 0;
+            if (result.setup_minutes_can < 0) result.setup_minutes_can = 0;
+            if (result.setup_minutes_boi < 0) result.setup_minutes_boi = 0;
+            if (result.setup_minutes_default < 0) result.setup_minutes_default = 0;
+            if (result.changeover_minutes_phu < 0) result.changeover_minutes_phu = 0;
+            if (result.changeover_minutes_can < 0) result.changeover_minutes_can = 0;
+            if (result.changeover_minutes_boi < 0) result.changeover_minutes_boi = 0;
+            if (result.changeover_minutes_default < 0) result.changeover_minutes_default = 0;
+
+            result.max_orders_per_group_batch = result.GetSafeMaxOrdersPerBatch();
+
+            return result;
         }
 
         private static DeliveryPaymentConfig MapDeliveryPayment(List<estimate_config> rows)
@@ -553,6 +615,28 @@ namespace AMMS.Infrastructure.Repositories
                 await UpsertTimeTextIfHasValueAsync("planning", "break_start_time", dto.planning.break_start_time, now, ct);
                 await UpsertTimeTextIfHasValueAsync("planning", "break_end_time", dto.planning.break_end_time, now, ct);
                 await UpsertTimeTextIfHasValueAsync("planning", "work_end_time", dto.planning.work_end_time, now, ct);
+            }
+
+            // 10) GROUPING (thuật toán ghép nhóm)
+            if (dto.grouping != null)
+            {
+                await UpsertNumericIfHasValueAsync("grouping", "setup_minutes_phu", dto.grouping.setup_minutes_phu, now, ct);
+                await UpsertNumericIfHasValueAsync("grouping", "setup_minutes_can", dto.grouping.setup_minutes_can, now, ct);
+                await UpsertNumericIfHasValueAsync("grouping", "setup_minutes_boi", dto.grouping.setup_minutes_boi, now, ct);
+                await UpsertNumericIfHasValueAsync("grouping", "setup_minutes_default", dto.grouping.setup_minutes_default, now, ct);
+
+                await UpsertNumericIfHasValueAsync("grouping", "changeover_minutes_phu", dto.grouping.changeover_minutes_phu, now, ct);
+                await UpsertNumericIfHasValueAsync("grouping", "changeover_minutes_can", dto.grouping.changeover_minutes_can, now, ct);
+                await UpsertNumericIfHasValueAsync("grouping", "changeover_minutes_boi", dto.grouping.changeover_minutes_boi, now, ct);
+                await UpsertNumericIfHasValueAsync("grouping", "changeover_minutes_default", dto.grouping.changeover_minutes_default, now, ct);
+
+                if (dto.grouping.max_orders_per_group_batch.HasValue)
+                {
+                    var raw = dto.grouping.max_orders_per_group_batch.Value;
+                    var safe = raw < 2 ? 2 : (raw > 50 ? 50 : raw);
+
+                    await UpsertNumericAsync("grouping", "max_orders_per_group_batch", safe, now, ct);
+                }
             }
 
             await _db.SaveChangesAsync(ct);

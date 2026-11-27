@@ -141,5 +141,50 @@ namespace AMMS.Infrastructure.Repositories
         {
             _db.sub_products.Remove(entity);
         }
+
+        public Task<List<sub_product>> GetByIdsWithProductTypeAsync(IReadOnlyCollection<int> ids, CancellationToken ct = default)
+        {
+            var idList = ids?.Distinct().ToList() ?? new List<int>();
+
+            return _db.sub_products
+                .Include(x => x.product_type)
+                .Where(x => idList.Contains(x.id))
+                .OrderBy(x => x.id)
+                .ToListAsync(ct);
+        }
+
+        public Task<List<sub_product>> GetPendingForImportAsync(IReadOnlyCollection<int>? ids, CancellationToken ct = default)
+        {
+            var query = _db.sub_products
+                .Where(x =>
+                    x.is_active == false &&
+                    x.is_imported == false &&
+                    x.quantity > 0);
+
+            if (ids != null && ids.Count > 0)
+            {
+                var idList = ids.Distinct().ToList();
+                query = query.Where(x => idList.Contains(x.id));
+            }
+
+            return query
+                .OrderBy(x => x.updated_at)
+                .ThenBy(x => x.id)
+                .ToListAsync(ct);
+        }
+
+        public Task<List<sub_product>> GetMergeCandidatesAsync(sub_product pending, CancellationToken ct = default)
+        {
+            return _db.sub_products
+                .Where(x =>
+                    x.id != pending.id &&
+                    x.is_active == true &&
+                    x.is_imported == true &&
+                    x.product_type_id == pending.product_type_id &&
+                    x.width == pending.width &&
+                    x.length == pending.length &&
+                    x.quantity >= 0)
+                .ToListAsync(ct);
+        }
     }
 }

@@ -1,21 +1,23 @@
 ﻿using AMMS.Application.Helpers;
-using AMMS.Infrastructure.DBContext;
+using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Helpers;
 using Hangfire;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.API.Jobs
 {
     public sealed class AutoCancelPendingRequestAfter3DaysJob
     {
-        private readonly AppDbContext _db;
+        private readonly IBackgroundJobRepository _jobRepo;
+        private readonly IAuditLogRepository _auditRepo;
         private readonly ILogger<AutoCancelPendingRequestAfter3DaysJob> _logger;
 
         public AutoCancelPendingRequestAfter3DaysJob(
-            AppDbContext db,
+            IBackgroundJobRepository jobRepo,
+            IAuditLogRepository auditRepo,
             ILogger<AutoCancelPendingRequestAfter3DaysJob> logger)
         {
-            _db = db;
+            _jobRepo = jobRepo;
+            _auditRepo = auditRepo;
             _logger = logger;
         }
 
@@ -26,23 +28,9 @@ namespace AMMS.API.Jobs
             var cutoff = now.AddDays(-3);
             const string cancelReason = "Yêu cầu bị hủy do hệ thống quá tải";
 
-            var candidates = await _db.order_requests
-                .AsNoTracking()
-                .Where(x =>
-                    x.order_request_date != null &&
-                    x.order_request_date <= cutoff &&
-                    x.process_status == "Pending")
-                .OrderBy(x => x.order_request_date)
-                .Select(x => new
-                {
-                    x.order_request_id,
-                    x.order_request_date,
-                    x.customer_name,
-                    x.customer_email
-                })
-                .ToListAsync(ct);
+            var candidateIds = await _jobRepo.GetStalePendingRequestIdsAsync(cutoff, ct);
 
-            if (candidates.Count == 0)
+            if (candidateIds.Count == 0)
             {
                 _logger.LogInformation(
                     "[AutoCancelPendingRequestAfter3DaysJob] No pending requests older than 3 days at {Now}",
@@ -52,68 +40,52 @@ namespace AMMS.API.Jobs
 
             _logger.LogInformation(
                 "[AutoCancelPendingRequestAfter3DaysJob] Found {Count} pending requests overdue 3 days",
-                candidates.Count);
+                candidateIds.Count);
 
             var successCount = 0;
             var skipCount = 0;
             var failCount = 0;
 
-            foreach (var item in candidates)
+            foreach (var requestId in candidateIds)
             {
                 if (ct.IsCancellationRequested)
                     break;
 
                 try
                 {
-                    var strategy = _db.Database.CreateExecutionStrategy();
-
-                    var updated = await strategy.ExecuteAsync(async () =>
+                    var updated = await _jobRepo.ExecuteInTransactionAsync(async txCt =>
                     {
-                        await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                        var req = await _db.order_requests
-                            .FirstOrDefaultAsync(x => x.order_request_id == item.order_request_id, ct);
+                        var req = await _jobRepo.GetRequestTrackingByIdAsync(requestId, txCt);
 
                         if (req == null)
-                        {
-                            await tx.RollbackAsync(ct);
                             return false;
-                        }
 
                         if (!string.Equals(req.process_status, "Pending", StringComparison.OrdinalIgnoreCase))
-                        {
-                            await tx.RollbackAsync(ct);
                             return false;
-                        }
 
                         if (!req.order_request_date.HasValue || req.order_request_date.Value > cutoff)
-                        {
-                            await tx.RollbackAsync(ct);
                             return false;
-                        }
 
                         req.process_status = "Cancel";
                         req.reason = cancelReason;
 
-                        await _db.SaveChangesAsync(ct);
-                        await tx.CommitAsync(ct);
+                        await _jobRepo.SaveChangesAsync(txCt);
                         return true;
-                    });
+                    }, ct);
 
                     if (updated)
                     {
                         successCount++;
                         _logger.LogInformation(
-                            "[AutoCancelPendingRequestAfter3DaysJob] Auto cancelled request successfully. RequestId={RequestId}, OrderRequestDate={OrderRequestDate}",
-                            item.order_request_id,
-                            item.order_request_date);
+                            "[AutoCancelPendingRequestAfter3DaysJob] Auto cancelled request successfully. RequestId={RequestId}",
+                            requestId);
                     }
                     else
                     {
                         skipCount++;
                         _logger.LogInformation(
                             "[AutoCancelPendingRequestAfter3DaysJob] Skip request because state changed. RequestId={RequestId}",
-                            item.order_request_id);
+                            requestId);
                     }
                 }
                 catch (Exception ex)
@@ -122,7 +94,7 @@ namespace AMMS.API.Jobs
                     _logger.LogError(
                         ex,
                         "[AutoCancelPendingRequestAfter3DaysJob] Auto cancel failed. RequestId={RequestId}",
-                        item.order_request_id);
+                        requestId);
                 }
             }
 
@@ -131,6 +103,16 @@ namespace AMMS.API.Jobs
                 successCount,
                 skipCount,
                 failCount);
+
+            if (successCount > 0 || failCount > 0)
+            {
+                await _auditRepo.WriteSystemJobAsync(
+                    jobName: nameof(AutoCancelPendingRequestAfter3DaysJob),
+                    action: "AUTO_CANCEL_REQUEST",
+                    entity: "order_request",
+                    detail: $"success={successCount}, skipped={skipCount}, failed={failCount}",
+                    ct: ct);
+            }
         }
     }
 }

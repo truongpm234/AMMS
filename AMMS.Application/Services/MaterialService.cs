@@ -1,13 +1,10 @@
 ﻿using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
-using AMMS.Shared.DTOs.Boms;
 using AMMS.Shared.DTOs.Common;
 using AMMS.Shared.DTOs.Materials;
 using AMMS.Shared.DTOs.Orders;
 using AMMS.Shared.Helpers;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.Application.Services
 {
@@ -16,13 +13,11 @@ namespace AMMS.Application.Services
         private readonly IMaterialRepository _materialRepository;
         private readonly ICostEstimateRepository _estimateRepo;
         private readonly IRequestRepository _reqRepo;
-        private readonly AppDbContext _db;
-        public MaterialService(IMaterialRepository materialRepository, ICostEstimateRepository costEstimateRepository, IRequestRepository requestRepository, AppDbContext db)
+        public MaterialService(IMaterialRepository materialRepository, ICostEstimateRepository costEstimateRepository, IRequestRepository requestRepository)
         {
             _materialRepository = materialRepository;
             _estimateRepo = costEstimateRepository;
             _reqRepo = requestRepository;
-            _db = db;
         }
 
         public async Task<List<material>> GetAllAsync()
@@ -98,57 +93,21 @@ namespace AMMS.Application.Services
     int orderId,
     CancellationToken ct = default)
         {
-            var header = await (
-                from o in _db.orders.AsNoTracking()
+            var header = await _materialRepository.GetOrderMaterialsSourceAsync(orderId, ct);
 
-                join q in _db.quotes.AsNoTracking()
-                    on o.quote_id equals q.quote_id into qj
-                from q in qj.DefaultIfEmpty()
-
-                join r in _db.order_requests.AsNoTracking()
-                    on q.order_request_id equals r.order_request_id into rj
-                from r in rj.DefaultIfEmpty()
-
-                where o.order_id == orderId
-                select new
-                {
-                    o,
-                    r
-                }
-            ).FirstOrDefaultAsync(ct);
-
-            if (header == null || header.r == null)
+            if (header == null)
                 return null;
 
-            var o1 = header.o;
-            var r1 = header.r;
-
-            /*
-             * Lấy order_item đầu tiên để fallback kích thước nếu request thiếu.
-             * Dùng EF.Property để tránh lỗi nếu entity order_item của bạn chưa khai báo property width_mm/length_mm.
-             */
-            var itemShape = await _db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .Select(x => new
-                {
-                    x.item_id,
-                    x.quantity,
-                    x.product_type_id,
-
-                    item_length_mm = EF.Property<int?>(x, "length_mm"),
-                    item_width_mm = EF.Property<int?>(x, "width_mm")
-                })
-                .FirstOrDefaultAsync(ct);
+            var o1 = header.Order;
+            var r1 = header.Request;
 
             /*
              * Kích thước sản phẩm:
              * Ưu tiên order_request vì đây là thông tin khách nhập/consultant chốt.
              * Fallback sang order_item nếu request thiếu length/width.
              */
-            var productLengthMm = r1.product_length_mm ?? itemShape?.item_length_mm;
-            var productWidthMm = r1.product_width_mm ?? itemShape?.item_width_mm;
+            var productLengthMm = r1.product_length_mm ?? header.ItemLengthMm;
+            var productWidthMm = r1.product_width_mm ?? header.ItemWidthMm;
             var productHeightMm = r1.product_height_mm;
 
             /*
@@ -158,24 +117,10 @@ namespace AMMS.Application.Services
             var printLengthMm = r1.print_length_mm;
             var printWidthMm = r1.print_width_mm;
 
-            cost_estimate? ce1 = null;
-
-            if (r1.accepted_estimate_id.HasValue && r1.accepted_estimate_id.Value > 0)
-            {
-                ce1 = await _db.cost_estimates
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x =>
-                        x.estimate_id == r1.accepted_estimate_id.Value &&
-                        x.order_request_id == r1.order_request_id,
-                        ct);
-            }
-
-            ce1 ??= await _db.cost_estimates
-                .AsNoTracking()
-                .Where(x => x.order_request_id == r1.order_request_id)
-                .OrderByDescending(x => x.is_active)
-                .ThenByDescending(x => x.estimate_id)
-                .FirstOrDefaultAsync(ct);
+            var ce1 = await _materialRepository.GetAcceptedOrLatestEstimateAsync(
+                r1.order_request_id,
+                r1.accepted_estimate_id,
+                ct);
 
             if (ce1 == null)
                 return null;
@@ -192,11 +137,7 @@ namespace AMMS.Application.Services
 
             if (!string.IsNullOrWhiteSpace(displayPaperCode))
             {
-                paperName = await _db.materials
-                    .AsNoTracking()
-                    .Where(m => m.code == displayPaperCode)
-                    .Select(m => m.name)
-                    .FirstOrDefaultAsync(ct)
+                paperName = await _materialRepository.GetMaterialNameByCodeAsync(displayPaperCode, ct)
                     ?? ce1.paper_name
                     ?? displayPaperCode;
             }
@@ -207,11 +148,7 @@ namespace AMMS.Application.Services
             if (string.IsNullOrWhiteSpace(displayLaminationName) &&
                 !string.IsNullOrWhiteSpace(displayLaminationCode))
             {
-                displayLaminationName = await _db.materials
-                    .AsNoTracking()
-                    .Where(m => m.code == displayLaminationCode)
-                    .Select(m => m.name)
-                    .FirstOrDefaultAsync(ct);
+                displayLaminationName = await _materialRepository.GetMaterialNameByCodeAsync(displayLaminationCode, ct);
             }
 
             var items = new List<OrderMaterialLineDto>();

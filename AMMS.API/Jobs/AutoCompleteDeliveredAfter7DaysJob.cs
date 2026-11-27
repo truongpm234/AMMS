@@ -1,21 +1,23 @@
 ﻿using AMMS.Application.Helpers;
-using AMMS.Infrastructure.DBContext;
+using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Helpers;
 using Hangfire;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.API.Jobs
 {
     public sealed class AutoCompleteDeliveredAfter7DaysJob
     {
-        private readonly AppDbContext _db;
+        private readonly IBackgroundJobRepository _jobRepo;
+        private readonly IAuditLogRepository _auditRepo;
         private readonly ILogger<AutoCompleteDeliveredAfter7DaysJob> _logger;
 
         public AutoCompleteDeliveredAfter7DaysJob(
-            AppDbContext db,
+            IBackgroundJobRepository jobRepo,
+            IAuditLogRepository auditRepo,
             ILogger<AutoCompleteDeliveredAfter7DaysJob> logger)
         {
-            _db = db;
+            _jobRepo = jobRepo;
+            _auditRepo = auditRepo;
             _logger = logger;
         }
 
@@ -25,22 +27,9 @@ namespace AMMS.API.Jobs
             var now = AppTime.NowVnUnspecified();
             var cutoff = now.AddDays(-7);
 
-            var candidates = await _db.orders
-                .AsNoTracking()
-                .Where(o =>
-                    o.confirmed_delivery_at != null &&
-                    o.confirmed_delivery_at <= cutoff &&
-                    o.status == "Delivery")
-                .OrderBy(o => o.confirmed_delivery_at)
-                .Select(o => new
-                {
-                    o.order_id,
-                    o.code,
-                    o.confirmed_delivery_at
-                })
-                .ToListAsync(ct);
+            var candidateIds = await _jobRepo.GetDeliveredOrderIdsBeforeAsync(cutoff, ct);
 
-            if (candidates.Count == 0)
+            if (candidateIds.Count == 0)
             {
                 _logger.LogInformation(
                     "[AutoCompleteDeliveredAfter7DaysJob] No delivery orders overdue 7 days at {Now}",
@@ -50,53 +39,35 @@ namespace AMMS.API.Jobs
 
             _logger.LogInformation(
                 "[AutoCompleteDeliveredAfter7DaysJob] Found {Count} overdue delivery orders to auto complete",
-                candidates.Count);
+                candidateIds.Count);
 
             var successCount = 0;
             var skipCount = 0;
             var failCount = 0;
 
-            foreach (var item in candidates)
+            foreach (var orderId in candidateIds)
             {
                 if (ct.IsCancellationRequested)
                     break;
 
                 try
                 {
-                    var strategy = _db.Database.CreateExecutionStrategy();
-
-                    var updated = await strategy.ExecuteAsync(async () =>
+                    var updated = await _jobRepo.ExecuteInTransactionAsync(async txCt =>
                     {
-                        await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-                        var order = await _db.orders
-                            .FirstOrDefaultAsync(x => x.order_id == item.order_id, ct);
+                        var order = await _jobRepo.GetOrderTrackingAsync(orderId, txCt);
 
                         if (order == null)
-                        {
-                            await tx.RollbackAsync(ct);
                             return false;
-                        }
 
                         // kiểm tra lại lần cuối để tránh race condition
                         if (!string.Equals(order.status, "Delivery", StringComparison.OrdinalIgnoreCase))
-                        {
-                            await tx.RollbackAsync(ct);
                             return false;
-                        }
 
                         if (!order.confirmed_delivery_at.HasValue || order.confirmed_delivery_at.Value > cutoff)
-                        {
-                            await tx.RollbackAsync(ct);
                             return false;
-                        }
 
-                        var request = await _db.order_requests
-                            .FirstOrDefaultAsync(x => x.order_id == item.order_id, ct);
-
-                        var productions = await _db.productions
-                            .Where(x => x.order_id == item.order_id)
-                            .ToListAsync(ct);
+                        var request = await _jobRepo.GetRequestTrackingByOrderIdAsync(orderId, txCt);
+                        var productions = await _jobRepo.GetProductionsTrackingByOrderIdAsync(orderId, txCt);
 
                         order.status = "Completed";
 
@@ -118,27 +89,23 @@ namespace AMMS.API.Jobs
                                 prod.end_date = now;
                         }
 
-                        await _db.SaveChangesAsync(ct);
-                        await tx.CommitAsync(ct);
+                        await _jobRepo.SaveChangesAsync(txCt);
                         return true;
-                    });
+                    }, ct);
 
                     if (updated)
                     {
                         successCount++;
                         _logger.LogInformation(
-                            "[AutoCompleteDeliveredAfter7DaysJob] Auto completed order successfully. OrderId={OrderId}, Code={Code}, ConfirmedDeliveryAt={ConfirmedDeliveryAt}",
-                            item.order_id,
-                            item.code,
-                            item.confirmed_delivery_at);
+                            "[AutoCompleteDeliveredAfter7DaysJob] Auto completed order successfully. OrderId={OrderId}",
+                            orderId);
                     }
                     else
                     {
                         skipCount++;
                         _logger.LogInformation(
-                            "[AutoCompleteDeliveredAfter7DaysJob] Skip order because state changed. OrderId={OrderId}, Code={Code}",
-                            item.order_id,
-                            item.code);
+                            "[AutoCompleteDeliveredAfter7DaysJob] Skip order because state changed. OrderId={OrderId}",
+                            orderId);
                     }
                 }
                 catch (Exception ex)
@@ -146,9 +113,8 @@ namespace AMMS.API.Jobs
                     failCount++;
                     _logger.LogError(
                         ex,
-                        "[AutoCompleteDeliveredAfter7DaysJob] Auto complete failed. OrderId={OrderId}, Code={Code}",
-                        item.order_id,
-                        item.code);
+                        "[AutoCompleteDeliveredAfter7DaysJob] Auto complete failed. OrderId={OrderId}",
+                        orderId);
                 }
             }
 
@@ -157,6 +123,16 @@ namespace AMMS.API.Jobs
                 successCount,
                 skipCount,
                 failCount);
+
+            if (successCount > 0 || failCount > 0)
+            {
+                await _auditRepo.WriteSystemJobAsync(
+                    jobName: nameof(AutoCompleteDeliveredAfter7DaysJob),
+                    action: "AUTO_COMPLETE_DELIVERED",
+                    entity: "orders",
+                    detail: $"success={successCount}, skipped={skipCount}, failed={failCount}",
+                    ct: ct);
+            }
         }
     }
 }

@@ -762,7 +762,7 @@ namespace AMMS.Infrastructure.Repositories
                     unit = m.unit,
                     request_date = o.delivery_date,
 
-                    // ✅ is_enough from orders
+                    // Lấy is_enough từ orders, không tính lại.
                     is_enough = o.is_enough,
                     is_buy = o.is_buy,
 
@@ -803,7 +803,7 @@ namespace AMMS.Infrastructure.Repositories
                     var needed = SafeToDecimal(neededD, 4);
                     var available = SafeToDecimal(availableD, 4);
 
-                    // ✅ BASE missing ONLY (no buffer, no rounding)
+                    // Thiếu hụt cơ bản: không cộng buffer, không làm tròn.
                     var missingBase = needed - available;
                     if (missingBase < 0m) missingBase = 0m;
 
@@ -832,7 +832,7 @@ namespace AMMS.Infrastructure.Repositories
                         needed = needed,
                         available = available,
 
-                        // ✅ quantity = missingBase
+                        // Số lượng cần mua = phần thiếu hụt cơ bản.
                         quantity = missingBase,
                         total_price = totalPriceBase,
                         is_buy = isBuySummary
@@ -1112,7 +1112,7 @@ namespace AMMS.Infrastructure.Repositories
         OrderId = oi.order_id!.Value,
         MaterialId = b.material_id!.Value,
 
-        // ✅ CAST trước, rồi mới ?? 0d
+        // Phải CAST sang double? trước rồi mới ?? 0d.
         StockQtyD = (double?)m.stock_qty ?? 0d,
         QtyD = (double)oi.quantity,
         QtyPerProductD = (double?)b.qty_per_product ?? 0d,

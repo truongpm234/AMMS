@@ -1,10 +1,10 @@
-﻿using AMMS.Application.Helpers;
+using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
+using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Constants;
 using AMMS.Shared.DTOs.PayOS;
-using AMMS.Shared.DTOs.Purchases;
+using AMMS.Shared.DTOs.Socket;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
@@ -20,19 +20,19 @@ namespace AMMS.API.Controllers
         private readonly IDealService _dealService;
         private readonly ILogger<OrdersController> _logger;
         private readonly IPaymentsService _paymentsService;
-        private readonly AppDbContext _db;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
         private readonly IPayOsService _payos;
         private readonly IConfiguration _config;
         private readonly IHubContext<RealtimeHub> _hub;
         public OrdersController(IHubContext<RealtimeHub> hub, IOrderService service, IDealService dealService, ILogger<OrdersController> logger,
-            IPaymentsService paymentsService, AppDbContext appDbContext, IPayOsService payos, IConfiguration config)
+            IPaymentsService paymentsService, IProductionExecutionRepository productionExecutionRepo, IPayOsService payos, IConfiguration config)
         {
             _hub = hub;
             _service = service;
             _dealService = dealService;
             _logger = logger;
             _paymentsService = paymentsService;
-            _db = appDbContext;
+            _productionExecutionRepo = productionExecutionRepo;
             _payos = payos;
             _config = config;
         }
@@ -138,6 +138,9 @@ namespace AMMS.API.Controllers
 
         [AllowAnonymous]
         [HttpGet("payos/remaining-status-by-order-id")]
+        [ProducesResponseType(typeof(RemainingPayOsStatusResponse), StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<IActionResult> CheckRemainingPayOsStatusByOrderId(
 [FromQuery] int order_id,
 CancellationToken ct)
@@ -145,9 +148,7 @@ CancellationToken ct)
             if (order_id <= 0)
                 return BadRequest(new { message = "order_id is required" });
 
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_id == order_id, ct);
+            var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(order_id, ct);
 
             if (req == null)
                 return NotFound(new { message = "Order request not found for order_id" });
@@ -164,7 +165,7 @@ CancellationToken ct)
 
             if (latest == null)
             {
-                return Ok(new
+                return Ok(new RemainingPayOsStatusResponse
                 {
                     found = false,
                     paid = false,
@@ -185,8 +186,11 @@ CancellationToken ct)
 
             if (_dealService.IsPaidStatus(latest.status))
             {
-                await _hub.Clients.All.SendAsync("Paid", new { message = "Paid" });
-                return Ok(new
+                // Gửi cả tên cũ (Paid) và tên mới (paid) để FE cũ không vỡ trong 1 sprint.
+                await _hub.Clients.All.SendAsync(RealtimeEvents.Paid, new { message = "Paid" });
+                await _hub.Clients.All.SendAsync(RealtimeEvents.LegacyPaid, new { message = "Paid" });
+
+                return Ok(new RemainingPayOsStatusResponse
                 {
                     found = true,
                     paid = true,
@@ -235,7 +239,7 @@ CancellationToken ct)
 
             if (!isPaid)
             {
-                return Ok(new
+                return Ok(new RemainingPayOsStatusResponse
                 {
                     found = true,
                     paid = false,
@@ -250,7 +254,7 @@ CancellationToken ct)
                 });
             }
 
-            return Ok(new
+            return Ok(new RemainingPayOsStatusResponse
             {
                 found = true,
                 paid = true,
@@ -278,7 +282,7 @@ CancellationToken ct)
         }
 
         private string GetFrontendBaseUrl()
-            => NormalizeBaseUrl(_config["Deal:BaseUrlFe"], "https://sep490-fe.vercel.app");
+            => NormalizeBaseUrl(_config["Deal:BaseUrlFe"], "https://daiphuchai.vercel.app");
 
         private string GetBackendBaseUrl()
             => NormalizeBaseUrl(_config["Deal:BaseUrl"], "https://amms-juaa.onrender.com");

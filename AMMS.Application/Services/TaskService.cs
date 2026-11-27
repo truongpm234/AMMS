@@ -1,11 +1,9 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Productions;
 using AMMS.Shared.Helpers;
-using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.Application.Services
 {
@@ -13,13 +11,16 @@ namespace AMMS.Application.Services
     {
         private readonly ITaskRepository _taskRepo;
         private readonly IProductionRepository _prodRepo;
-        private readonly AppDbContext _db;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
 
-        public TaskService(ITaskRepository taskRepo, IProductionRepository prodRepo, AppDbContext db)
+        public TaskService(
+            ITaskRepository taskRepo,
+            IProductionRepository prodRepo,
+            IProductionExecutionRepository productionExecutionRepo)
         {
             _taskRepo = taskRepo;
             _prodRepo = prodRepo;
-            _db = db;
+            _productionExecutionRepo = productionExecutionRepo;
         }
 
         public async Task<bool> SetTaskReadyAsync(int taskId, CancellationToken ct = default)
@@ -31,9 +32,7 @@ namespace AMMS.Application.Services
             if (!current.prod_id.HasValue || !current.seq_num.HasValue)
                 throw new InvalidOperationException("Task thiếu prod_id hoặc seq_num.");
 
-            var prod = await _db.productions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.prod_id == current.prod_id.Value, ct);
+            var prod = await _productionExecutionRepo.GetProductionTrackedByIdAsync(current.prod_id.Value, ct);
 
             if (prod == null)
                 throw new InvalidOperationException("Không tìm thấy production của task.");
@@ -53,9 +52,7 @@ namespace AMMS.Application.Services
 
             if (isGroupProduction)
             {
-                var activeOrderCount = await _db.prod_orders
-                    .AsNoTracking()
-                    .CountAsync(x => x.prod_id == prod.prod_id && x.status == "Active", ct);
+                var activeOrderCount = await _productionExecutionRepo.CountActiveProdOrdersAsync(prod.prod_id, ct);
 
                 if (activeOrderCount < 2)
                     throw new InvalidOperationException("Production ghép cần ít nhất 2 order active.");
@@ -67,9 +64,7 @@ namespace AMMS.Application.Services
                 if (!prod.order_id.HasValue)
                     throw new InvalidOperationException("Production chưa gắn với order.");
 
-                var order = await _db.orders
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.order_id == prod.order_id.Value, ct);
+                var order = await _productionExecutionRepo.GetOrderWithTrackingAsync(prod.order_id.Value, ct);
 
                 if (order == null)
                     throw new InvalidOperationException("Không tìm thấy order của production.");
@@ -85,7 +80,7 @@ namespace AMMS.Application.Services
                 throw new InvalidOperationException("Task đã Finished, không thể chuyển lại Ready.");
 
             var dep = await ProductionDependencyValidator.CheckTaskCanStartAsync(
-                    _db,
+                    _productionExecutionRepo,
                     taskId,
                     ct);
 
@@ -168,10 +163,7 @@ namespace AMMS.Application.Services
             int groupTaskId,
             CancellationToken ct)
         {
-            var groupTask = await _db.tasks
-                .AsNoTracking()
-                .Include(x => x.process)
-                .FirstOrDefaultAsync(x => x.task_id == groupTaskId, ct);
+            var groupTask = await _productionExecutionRepo.GetGroupTaskWithTrackingAsync(groupTaskId, ct);
 
             if (groupTask == null)
                 throw new InvalidOperationException("Không tìm thấy group task.");
@@ -182,35 +174,17 @@ namespace AMMS.Application.Services
             var groupSeq = groupTask.seq_num.Value;
             var groupCode = NormCode(groupTask.process?.process_code);
 
-            var links = await _db.task_links
-                .AsNoTracking()
-                .Where(x =>
-                    x.group_task_id == groupTaskId &&
-                    (
-                        x.status == null ||
-                        x.status.ToUpper() != "CANCELLED"
-                    ))
-                .ToListAsync(ct);
+            var links = await _productionExecutionRepo.GetActiveTaskLinksByGroupTaskIdAsync(groupTaskId, ct);
 
             if (links.Count == 0)
                 return;
 
             foreach (var link in links)
             {
-                var notFinishedBefore = await _db.tasks
-                    .AsNoTracking()
-                    .Include(x => x.process)
-                    .Where(x =>
-                        x.prod_id == link.single_prod_id &&
-                        x.seq_num.HasValue &&
-                        x.seq_num.Value < groupSeq &&
-                        (
-                            x.status == null ||
-                            x.status.ToUpper() != "FINISHED"
-                        ))
-                    .OrderBy(x => x.seq_num)
-                    .ThenBy(x => x.task_id)
-                    .ToListAsync(ct);
+                var notFinishedBefore = await _productionExecutionRepo.GetUnfinishedTasksBeforeSeqAsync(
+                    link.single_prod_id,
+                    groupSeq,
+                    ct);
 
                 if (notFinishedBefore.Count > 0)
                 {
@@ -219,22 +193,10 @@ namespace AMMS.Application.Services
                         $"Còn thiếu: {string.Join(",", notFinishedBefore.Select(x => x.process?.process_code ?? x.name))}");
                 }
 
-                var previousGroupLinks = await _db.task_links
-                    .AsNoTracking()
-                    .Where(x =>
-                        x.single_prod_id == link.single_prod_id &&
-                        x.group_task_id != groupTaskId &&
-                        (
-                            x.status == null ||
-                            x.status.ToUpper() != "CANCELLED"
-                        ))
-                    .Select(x => new
-                    {
-                        x.group_task_id,
-                        x.order_id,
-                        x.process_code
-                    })
-                    .ToListAsync(ct);
+                var previousGroupLinks = await _productionExecutionRepo.GetOtherLinksBySingleProdIdAsync(
+                    link.single_prod_id,
+                    groupTaskId,
+                    ct);
 
                 if (previousGroupLinks.Count == 0)
                     continue;
@@ -244,11 +206,9 @@ namespace AMMS.Application.Services
                     .Distinct()
                     .ToList();
 
-                var prevGroupTasks = await _db.tasks
-                    .AsNoTracking()
-                    .Include(x => x.process)
-                    .Where(x => prevGroupTaskIds.Contains(x.task_id))
-                    .ToDictionaryAsync(x => x.task_id, ct);
+                var prevGroupTasks = await _productionExecutionRepo.GetTasksWithProcessByIdsAsync(
+                    prevGroupTaskIds,
+                    ct);
 
                 foreach (var prev in previousGroupLinks)
                 {
@@ -269,15 +229,11 @@ namespace AMMS.Application.Services
 
                     var prevProcessCode = NormCode(prev.process_code);
 
-                    var hasQty = await _db.task_qtys
-                        .AsNoTracking()
-                        .AnyAsync(x =>
-                            x.group_task_id == prev.group_task_id &&
-                            x.order_id == link.order_id &&
-                            x.process_code != null &&
-                            x.process_code.Trim().ToUpper() == prevProcessCode &&
-                            x.qty_good > 0,
-                            ct);
+                    var hasQty = await _productionExecutionRepo.HasAllocatedQtyAsync(
+                        prev.group_task_id,
+                        link.order_id,
+                        prevProcessCode,
+                        ct);
 
                     if (!hasQty)
                     {

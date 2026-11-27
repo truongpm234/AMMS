@@ -1,12 +1,13 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Application.Services;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
+using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Google;
 using AMMS.Shared.DTOs.User;
 using ExcelDataReader;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
 
@@ -21,17 +22,19 @@ namespace AMMS.API.Controllers
         private readonly JWTService _jwt;
         private readonly GoogleAuthService _googleAuthService;
         private readonly IEmailService _emailService;
-        private readonly AppDbContext _db;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
 
-        public UserController(IUserService userService, JWTService jwt, GoogleAuthService googleAuthService, IEmailService emailService, AppDbContext dbContext)
+        public UserController(IUserService userService, JWTService jwt, GoogleAuthService googleAuthService, IEmailService emailService, IProductionExecutionRepository productionExecutionRepo)
         {
             _userService = userService;
             _jwt = jwt;
             _googleAuthService = googleAuthService;
             _emailService = emailService;
-            _db = dbContext;
+            _productionExecutionRepo = productionExecutionRepo;
         }
 
+        [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("/login")]
         public async Task<IActionResult> Login([FromBody] UserLoginRequestDto request)
         {
@@ -47,6 +50,7 @@ namespace AMMS.API.Controllers
 
 
         [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("/login-with-google")]
         public async Task<IActionResult> GoogleLogin(GoogleLoginRequestDto req)
         {
@@ -77,6 +81,16 @@ namespace AMMS.API.Controllers
                 Console.WriteLine("GOOGLE LOGIN ERROR:");
                 Console.WriteLine(ex.ToString());
 
+                // Cấu hình thiếu (GoogleAuth:ClientId rỗng) → lỗi do server, trả message rõ ràng
+                if (ex is InvalidOperationException && _googleAuthService.ClientIds.Count == 0)
+                {
+                    return StatusCode(500, new
+                    {
+                        error = "Google login chưa được cấu hình trên server.",
+                        detail = ex.Message
+                    });
+                }
+
                 return StatusCode(500, new
                 {
                     error = ex.Message,
@@ -85,6 +99,8 @@ namespace AMMS.API.Controllers
             }
         }
 
+        [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("/register")]
         public async Task<UserRegisterResponseDto> Register([FromBody] UserRegisterRequestDto request, string otp)
         {
@@ -113,6 +129,8 @@ namespace AMMS.API.Controllers
             return Ok(await _userService.GetAllUser());
         }
 
+        [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("/reset-password")]
         public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordRequest req)
         {
@@ -120,6 +138,8 @@ namespace AMMS.API.Controllers
             return Ok(new { message = "Đặt lại mật khẩu thành công" });
         }
 
+        [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("/forgot-password")]
         public async Task<IActionResult> ForgotPassword([FromBody] string email)
         {
@@ -230,7 +250,7 @@ namespace AMMS.API.Controllers
 
                     int roleId;
 
-                    // ✅ role dạng số
+                    // Role dạng số.
                     if (int.TryParse(roleRaw, out int parsedRoleId))
                     {
                         if (parsedRoleId < 1 || parsedRoleId > 15)
@@ -238,7 +258,7 @@ namespace AMMS.API.Controllers
 
                         roleId = parsedRoleId;
                     }
-                    // ✅ role dạng string
+                    // Role dạng string.
                     else
                     {
                         if (!roleMap.ContainsKey(roleRaw))
@@ -249,8 +269,7 @@ namespace AMMS.API.Controllers
 
                     var passwordHash = BCrypt.Net.BCrypt.HashPassword(password);
 
-                    var existing = await _db.users
-                        .FirstOrDefaultAsync(x => x.username == username);
+                    var existing = await _productionExecutionRepo.GetUserByUsernameAsync(username);
 
                     if (existing != null)
                     {
@@ -298,9 +317,9 @@ namespace AMMS.API.Controllers
             }
 
             if (users.Any())
-                await _db.users.AddRangeAsync(users);
+                await _productionExecutionRepo.AddUsersAsync(users);
 
-            await _db.SaveChangesAsync();
+            await _productionExecutionRepo.SaveChangesAsync();
 
             return Ok("Upload thành công");
         }

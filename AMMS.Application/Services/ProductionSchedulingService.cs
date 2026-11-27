@@ -1,7 +1,6 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
 using AMMS.Infrastructure.Configurations;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Planning;
@@ -16,7 +15,8 @@ namespace AMMS.Application.Services
 {
     public class ProductionSchedulingService : IProductionSchedulingService
     {
-        private readonly AppDbContext _db;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
+        private readonly ICostEstimateRepository _estimateRepo;
         private readonly IMachineRepository _machineRepo;
         private readonly ITaskRepository _taskRepo;
         private readonly WorkCalendar _cal;
@@ -27,7 +27,8 @@ namespace AMMS.Application.Services
         private readonly NotificationService _noti;
 
         public ProductionSchedulingService(
-            AppDbContext db,
+            IProductionExecutionRepository productionExecutionRepo,
+            ICostEstimateRepository estimateRepo,
             IHubContext<RealtimeHub> hub,
             NotificationService noti,
             IProductionRepository prodRepo,
@@ -37,7 +38,8 @@ namespace AMMS.Application.Services
             WorkCalendar cal,
             ILogger<ProductionSchedulingService> logger, IOptions<SchedulingOptions> opt)
         {
-            _db = db;
+            _productionExecutionRepo = productionExecutionRepo;
+            _estimateRepo = estimateRepo;
             _machineRepo = machineRepo;
             _taskRepo = taskRepo;
             _cal = cal;
@@ -50,20 +52,84 @@ namespace AMMS.Application.Services
 
         private async Task<int> GetMinStartWaitMinutesAsync(CancellationToken ct = default)
         {
-            var hours = await _db.estimate_config
-                .AsNoTracking()
-                .Where(x =>
-                    x.config_group == "planning" &&
-                    x.config_key == "min_start_wait_hours")
-                .OrderByDescending(x => x.updated_at)
-                .Select(x => (decimal?)x.value_num)
-                .FirstOrDefaultAsync(ct);
+            var hours = await _productionExecutionRepo.GetMinStartWaitHoursAsync(ct);
 
             var resolvedHours = hours.HasValue && hours.Value > 0m
                 ? hours.Value
                 : 24m;
 
             return Math.Max(24 * 60, (int)Math.Ceiling(resolvedHours * 60m));
+        }
+
+        /// <summary>
+        /// Nạp trước lịch (ngày lễ / ngày nghỉ) cho toàn bộ horizon lập kế hoạch.
+        /// Horizon = từ hôm nay tới delivery_date + biên an toàn, hoặc +90 ngày nếu không có delivery_date.
+        /// Chỉ tốn 1 truy vấn DB thay vì 1 truy vấn cho mỗi ngày được kiểm tra.
+        /// </summary>
+        private async Task PrimeCalendarForPlanningAsync(
+            DateTime now,
+            PlanningContext ctx,
+            CancellationToken ct)
+        {
+            var from = now.Date;
+
+            var to = ctx.DesiredDeliveryDate.HasValue
+                ? ctx.DesiredDeliveryDate.Value.Date.AddDays(14)
+                : from.AddDays(90);
+
+            if (to < from)
+                to = from.AddDays(90);
+
+            await _cal.PrimeAsync(from, to, ct);
+        }
+
+        /// <summary>
+        /// Kiểm tra plan có kịp ngày giao hay không và ghi log rõ ràng.
+        /// Giúp phát hiện sớm đơn hàng bị trễ do thiếu năng lực máy / lịch nghỉ dày,
+        /// thay vì âm thầm ghi planned_end_date vượt delivery_date.
+        /// </summary>
+        private void LogScheduleFeasibility(
+            int orderId,
+            PlanningContext ctx,
+            PlanBuildResult plan,
+            DateTime now)
+        {
+            var plannedStart = plan.Stages.Min(x => x.PlannedStart);
+            var plannedEnd = plan.Stages.Max(x => x.PlannedEnd);
+
+            if (!ctx.DesiredDeliveryDate.HasValue)
+            {
+                _logger.LogInformation(
+                    "ScheduleOrder OK (không có delivery_date). OrderId={OrderId}, Start={Start:yyyy-MM-dd HH:mm}, End={End:yyyy-MM-dd HH:mm}, Stages={Stages}",
+                    orderId, plannedStart, plannedEnd, plan.Stages.Count);
+                return;
+            }
+
+            var deadline = ResolveFinishDeadline(ctx.DesiredDeliveryDate.Value);
+
+            if (plannedEnd <= deadline)
+            {
+                _logger.LogInformation(
+                    "ScheduleOrder OK. OrderId={OrderId}, Start={Start:yyyy-MM-dd HH:mm}, End={End:yyyy-MM-dd HH:mm}, Deadline={Deadline:yyyy-MM-dd HH:mm}, BufferHours={Buffer:F1}",
+                    orderId, plannedStart, plannedEnd, deadline,
+                    (deadline - plannedEnd).TotalHours);
+                return;
+            }
+
+            // Trễ hạn -> cảnh báo kèm chẩn đoán để bộ phận sản xuất xử lý (thêm ca / đổi máy / thương lượng ngày giao).
+            var lateHours = (plannedEnd - deadline).TotalHours;
+            var bottleneck = plan.Stages
+                .OrderByDescending(x => (x.PlannedEnd - x.PlannedStart).TotalHours)
+                .FirstOrDefault();
+
+            _logger.LogWarning(
+                "ScheduleOrder LATE. OrderId={OrderId}, PlannedEnd={PlannedEnd:yyyy-MM-dd HH:mm}, Deadline={Deadline:yyyy-MM-dd HH:mm}, LateHours={LateHours:F1}, Stages={Stages}, Bottleneck={Bottleneck}/{BottleneckMachine} ({BottleneckHours:F1}h). " +
+                "Gợi ý: tăng capacity máy bottleneck, thêm ca làm việc, bỏ ngày nghỉ không bắt buộc, hoặc dời ngày giao.",
+                orderId, plannedEnd, deadline, lateHours, plan.Stages.Count,
+                bottleneck?.ProcessCode, bottleneck?.MachineCode,
+                bottleneck == null ? 0 : (bottleneck.PlannedEnd - bottleneck.PlannedStart).TotalHours);
+
+            _ = now;
         }
 
         private DateTime EnsurePlanStartNotSameDay(
@@ -90,12 +156,8 @@ namespace AMMS.Application.Services
     bool isPriority = false,
     CancellationToken ct = default)
         {
-            var strategy = _db.Database.CreateExecutionStrategy();
-
-            return await strategy.ExecuteAsync(async () =>
+            return await _productionExecutionRepo.ExecuteInTransactionAsync(async txCt =>
             {
-                await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
                 try
                 {
                     var now = AppTime.NowVnUnspecified();
@@ -117,6 +179,10 @@ namespace AMMS.Application.Services
                         ctx.SheetsTotal,
                         ctx.SheetsRequired);
 
+                    // Nạp trước lịch làm việc (ngày lễ / ngày nghỉ) 1 lần cho cả khoảng cần lập kế hoạch,
+                    // tránh truy vấn DB lặp lại cho từng ngày trong lúc build plan.
+                    await PrimeCalendarForPlanningAsync(now, ctx, ct);
+
                     var plan = await BuildStagePlansAsync(ctx, now, ct);
 
                     if (plan.Stages.Count == 0)
@@ -124,6 +190,8 @@ namespace AMMS.Application.Services
                         throw new InvalidOperationException(
                             $"No stage plan generated for order {orderId}. RawCsv={ctx.RawProductionProcessCsv}");
                     }
+
+                    LogScheduleFeasibility(orderId, ctx, plan, now);
 
                     var prod = await GetOrCreateProductionAsync(
                         orderId,
@@ -140,11 +208,9 @@ namespace AMMS.Application.Services
                     prod.planned_end_date = plan.Stages.Max(x => x.PlannedEnd);
                     prod.group_process_codes = plan.NormalizedProcessCsv;
 
-                    await _db.SaveChangesAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(ct);
 
-                    var order = await _db.orders
-                        .AsTracking()
-                        .FirstOrDefaultAsync(o => o.order_id == orderId, ct);
+                    var order = await _productionExecutionRepo.GetOrderTrackingAsync(orderId, ct);
 
                     if (order == null)
                         throw new InvalidOperationException($"Order {orderId} not found when updating production_id");
@@ -152,7 +218,7 @@ namespace AMMS.Application.Services
                     if (order.production_id != prod.prod_id)
                     {
                         order.production_id = prod.prod_id;
-                        await _db.SaveChangesAsync(ct);
+                        await _productionExecutionRepo.SaveChangesAsync(ct);
                     }
 
                     /*
@@ -161,20 +227,15 @@ namespace AMMS.Application.Services
                      */
                     if (string.IsNullOrWhiteSpace(prod.prod_method))
                     {
-                        await tx.CommitAsync(ct);
                         return prod.prod_id;
                     }
 
-                    var existingTasks = await _db.tasks
-                        .Where(t => t.prod_id == prod.prod_id)
-                        .OrderBy(t => t.seq_num)
-                        .ThenBy(t => t.task_id)
-                        .ToListAsync(ct);
+                    var existingTasks = await _productionExecutionRepo.GetTasksTrackingByProdIdAsync(prod.prod_id, ct);
 
                     if (existingTasks.Count > 0)
                     {
-                        _db.tasks.RemoveRange(existingTasks);
-                        await _db.SaveChangesAsync(ct);
+                        _productionExecutionRepo.RemoveTasks(existingTasks);
+                        await _productionExecutionRepo.SaveChangesAsync(ct);
                     }
 
                     var taskRows = plan.Stages
@@ -195,7 +256,7 @@ namespace AMMS.Application.Services
                         })
                         .ToList();
 
-                    await _db.tasks.AddRangeAsync(taskRows, ct);
+                    await _productionExecutionRepo.AddTasksAsync(taskRows);
 
                     prod.status = "Scheduled";
                     prod.actual_start_date = null;
@@ -203,15 +264,12 @@ namespace AMMS.Application.Services
 
                     order.status = "Scheduled";
 
-                    await _db.SaveChangesAsync(ct);
-                    await tx.CommitAsync(ct);
+                    await _productionExecutionRepo.SaveChangesAsync(ct);
 
                     return prod.prod_id;
                 }
                 catch (Exception ex)
                 {
-                    await tx.RollbackAsync(ct);
-
                     _logger.LogError(
                         ex,
                         "ScheduleOrderAsync FAILED. OrderId={OrderId}, ProductTypeId={ProductTypeId}, ProductionProcessCsv={ProductionProcessCsv}",
@@ -230,6 +288,7 @@ namespace AMMS.Application.Services
             if (ctx == null) return null;
 
             var now = AppTime.NowVnUnspecified();
+            await PrimeCalendarForPlanningAsync(now, ctx, ct);
             var plan = await BuildStagePlansAsync(ctx, now, ct);
 
             var estimatedFinish = plan.Stages.Count == 0
@@ -270,28 +329,16 @@ namespace AMMS.Application.Services
 
         private async Task<production> GetOrCreateProductionAsync(int orderId, int productTypeId, int? managerId, DateTime now)
         {
-            var order = await _db.orders
-                .FromSqlInterpolated($@"
-            SELECT *
-            FROM ""AMMS_DB"".""orders""
-            WHERE order_id = {orderId}
-            FOR UPDATE")
-                .FirstAsync();
+            var order = await _productionExecutionRepo.GetOrderForUpdateLockedAsync(orderId);
 
             production? prod = null;
 
             if (order.production_id.HasValue)
             {
-                prod = await _db.productions
-                    .AsTracking()
-                    .FirstOrDefaultAsync(p => p.prod_id == order.production_id.Value && p.end_date == null);
+                prod = await _productionExecutionRepo.GetOpenProductionByIdAsync(order.production_id.Value);
             }
 
-            prod ??= await _db.productions
-                .AsTracking()
-                .Where(p => p.order_id == orderId && p.end_date == null)
-                .OrderByDescending(p => p.prod_id)
-                .FirstOrDefaultAsync();
+            prod ??= await _productionExecutionRepo.GetLatestOpenProductionByOrderIdTrackingAsync(orderId);
 
             if (prod != null)
                 return prod;
@@ -308,17 +355,17 @@ namespace AMMS.Application.Services
                 actual_start_date = null
             };
 
-            await _db.productions.AddAsync(prod);
-            await _db.SaveChangesAsync();
+            await _productionExecutionRepo.AddProductionAsync(prod);
+            await _productionExecutionRepo.SaveChangesAsync();
 
             prod.code = $"PROD-{prod.prod_id:00000}";
-            await _db.SaveChangesAsync();
+            await _productionExecutionRepo.SaveChangesAsync();
 
             await _hub.Clients.Group(RealtimeGroups.ByRole("production manager")).SendAsync("production", new { message = $"Lệnh sản xuất {prod.prod_id} đã được lên lịch" });
             await _noti.CreateNotfi(6, $"Lệnh sản xuất {prod.prod_id} đã được lên lịch", null, prod.prod_id, "Inprocessing");
 
             order.production_id = prod.prod_id;
-            await _db.SaveChangesAsync();
+            await _productionExecutionRepo.SaveChangesAsync();
 
             return prod;
         }
@@ -329,73 +376,15 @@ namespace AMMS.Application.Services
     string? rawProductionProcessCsv,
     CancellationToken ct)
         {
-            var row = await (
-                from o in _db.orders.AsNoTracking()
-                where o.order_id == orderId
+            var row = await _productionExecutionRepo.GetPlanningRowByOrderIdAsync(orderId, ct);
 
-                let firstItem = _db.order_items.AsNoTracking()
-                    .Where(i => i.order_id == o.order_id)
-                    .OrderBy(i => i.item_id)
-                    .Select(i => new
-                    {
-                        i.production_process,
-                        i.quantity,
-                        i.length_mm,
-                        i.width_mm,
-                        i.height_mm
-                    })
-                    .FirstOrDefault()
-
-                join q in _db.quotes.AsNoTracking() on o.quote_id equals q.quote_id into qj
-                from q in qj.DefaultIfEmpty()
-
-                join r in _db.order_requests.AsNoTracking() on q.order_request_id equals r.order_request_id into rj
-                from r in rj.DefaultIfEmpty()
-
-                select new
-                {
-                    order_id = o.order_id,
-                    order_date = o.order_date,
-                    order_delivery_date = o.delivery_date,
-                    order_request_id = (int?)r.order_request_id,
-                    accepted_estimate_id = (int?)r.accepted_estimate_id,
-                    request_qty = (int?)r.quantity,
-                    request_delivery_date = (DateTime?)r.delivery_date,
-                    number_of_plates = (int?)r.number_of_plates,
-                    is_one_side_box = (bool?)r.is_one_side_box,
-                    product_length_mm = (int?)r.product_length_mm,
-                    product_width_mm = (int?)r.product_width_mm,
-                    product_height_mm = (int?)r.product_height_mm,
-                    first_item_process = firstItem != null ? firstItem.production_process : null,
-                    first_item_qty = firstItem != null ? (int?)firstItem.quantity : null,
-                    first_item_length = firstItem != null ? firstItem.length_mm : null,
-                    first_item_width = firstItem != null ? firstItem.width_mm : null,
-                    first_item_height = firstItem != null ? firstItem.height_mm : null
-                }
-            ).FirstOrDefaultAsync(ct);
-
-            var prodInfo = await _db.productions
-    .AsNoTracking()
-    .Where(x => x.order_id == orderId)
-    .OrderByDescending(x => x.prod_id)
-    .Select(x => new
-    {
-        x.prod_method,
-        x.sub_product_id,
-        x.sub_product_used_qty,
-        x.nvl_qty
-    })
-    .FirstOrDefaultAsync(ct);
+            var prodInfo = await _productionExecutionRepo.GetLatestProductionPlanningInfoAsync(orderId, ct);
 
             string? subProductProcess = null;
 
             if (prodInfo?.sub_product_id.HasValue == true)
             {
-                subProductProcess = await _db.sub_products
-                    .AsNoTracking()
-                    .Where(x => x.id == prodInfo.sub_product_id.Value)
-                    .Select(x => x.product_process)
-                    .FirstOrDefaultAsync(ct);
+                subProductProcess = await _productionExecutionRepo.GetSubProductProcessBySubProductIdAsync(prodInfo.sub_product_id.Value, ct);
             }
 
             if (row == null || !row.order_request_id.HasValue)
@@ -439,9 +428,7 @@ namespace AMMS.Application.Services
 
         private async Task<PlanningContext?> BuildPlanningContextByOrderRequestAsync(int orderRequestId, CancellationToken ct)
         {
-            var req = await _db.order_requests
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_request_id == orderRequestId, ct);
+            var req = await _productionExecutionRepo.GetOrderRequestSchedulingRowAsync(orderRequestId, ct);
 
             if (req == null) return null;
 
@@ -449,11 +436,7 @@ namespace AMMS.Application.Services
             if (string.IsNullOrWhiteSpace(ptCode))
                 return null;
 
-            var productTypeId = await _db.product_types
-                .AsNoTracking()
-                .Where(x => x.code == ptCode)
-                .Select(x => (int?)x.product_type_id)
-                .FirstOrDefaultAsync(ct);
+            var productTypeId = await _productionExecutionRepo.GetProductTypeIdByExactCodeAsync(ptCode, ct);
 
             if (!productTypeId.HasValue)
                 return null;
@@ -486,23 +469,15 @@ namespace AMMS.Application.Services
 
         private async Task<cost_estimate?> ResolveEstimateAsync(int orderRequestId, int? acceptedEstimateId, CancellationToken ct)
         {
-            var query = _db.cost_estimates
-                .AsNoTracking()
-                .Where(x => x.order_request_id == orderRequestId);
-
             if (acceptedEstimateId.HasValue && acceptedEstimateId.Value > 0)
             {
-                var accepted = await query
-                    .FirstOrDefaultAsync(x => x.estimate_id == acceptedEstimateId.Value, ct);
+                var accepted = await _estimateRepo.GetByIdAsync(acceptedEstimateId.Value);
 
-                if (accepted != null)
+                if (accepted != null && accepted.order_request_id == orderRequestId)
                     return accepted;
             }
 
-            return await query
-                .OrderByDescending(x => x.is_active)
-                .ThenByDescending(x => x.estimate_id)
-                .FirstOrDefaultAsync(ct);
+            return await _estimateRepo.GetByOrderRequestIdAsync(orderRequestId);
         }
 
         private async Task<PlanBuildResult> BuildStagePlansAsync(
@@ -527,14 +502,7 @@ namespace AMMS.Application.Services
 
             if (processCodes.Count == 0)
             {
-                processCodes = await _db.product_type_processes
-                    .AsNoTracking()
-                    .Where(x =>
-                        x.product_type_id == ctx.ProductTypeId &&
-                        (x.is_active ?? true))
-                    .OrderBy(x => x.seq_num)
-                    .Select(x => x.process_code ?? "")
-                    .ToListAsync(ct);
+                processCodes = await _productionExecutionRepo.GetDefaultProcessCodesByProductTypeAsync(ctx.ProductTypeId, ct);
 
                 processCodes = processCodes
                     .Select(NormScheduleCode)
@@ -547,7 +515,7 @@ namespace AMMS.Application.Services
             var requiredUnits = BuildRequiredUnitsForSingleSchedule(ctx, processCodes);
 
             var machinePlans = await ProductionMachinePlanHelper.BuildMachinePlanAsync(
-                db: _db,
+                repo: _productionExecutionRepo,
                 cal: _cal,
                 productTypeId: ctx.ProductTypeId,
                 processCodes: processCodes,
@@ -598,11 +566,7 @@ namespace AMMS.Application.Services
 
             if (!string.IsNullOrWhiteSpace(step.machine))
             {
-                result = await _db.machines
-                    .AsNoTracking()
-                    .Where(x => x.is_active && x.machine_code == step.machine)
-                    .OrderBy(x => x.machine_code)
-                    .ToListAsync(ct);
+                result = await _productionExecutionRepo.GetActiveMachinesByCodeAsync(step.machine, ct);
 
                 if (result.Count > 0)
                 {
@@ -615,13 +579,7 @@ namespace AMMS.Application.Services
 
             if (!string.IsNullOrWhiteSpace(pcode))
             {
-                result = await _db.machines
-                    .AsNoTracking()
-                    .Where(x => x.is_active && x.process_code != null)
-                    .Where(x => x.process_code!.Trim().ToUpper() == pcode)
-                    .OrderByDescending(x => x.capacity_per_hour)
-                    .ThenBy(x => x.machine_code)
-                    .ToListAsync(ct);
+                result = await _productionExecutionRepo.GetActiveMachinesByProcessCodeAsync(pcode, ct);
 
                 if (result.Count > 0)
                 {
@@ -630,12 +588,11 @@ namespace AMMS.Application.Services
                 }
             }
 
-            result = await _db.machines
-                .AsNoTracking()
-                .Where(x => x.is_active && x.process_name == step.process_name)
+            result = (await _productionExecutionRepo.GetActiveMachinesAsync(ct))
+                .Where(x => x.process_name == step.process_name)
                 .OrderByDescending(x => x.capacity_per_hour)
                 .ThenBy(x => x.machine_code)
-                .ToListAsync(ct);
+                .ToList();
 
             cache[cacheKey] = result;
             return result;
@@ -1145,33 +1102,61 @@ namespace AMMS.Application.Services
 
             var stepMinutes = Math.Max(5, _opt.AnchorSearchStepMinutes);
 
-            var totalMinutes = Math.Max(0, (candidateAnchor - earliestAnchor).TotalMinutes);
-            var maxIterations = Math.Max(1, (int)Math.Ceiling(totalMinutes / stepMinutes) + 1);
+            /*
+             * Thay vì quét tuyến tính từng bước 15 phút (có thể tới hàng trăm lần build plan),
+             * ta ưu tiên anchor muộn nhất có thể (just-in-time) và lùi dần theo bước lớn hơn,
+             * vừa lùi vừa kiểm tra. Nếu bước lớn vượt qua thì quay lại quét chi tiết trong
+             * đúng 1 khoảng nhỏ => tổng số lần build plan giảm đáng kể.
+             */
 
-            var anchor = candidateAnchor;
+            // Lần 1: thử đúng anchor muộn nhất (kỳ vọng vừa khít deadline).
+            var probe = await TryBuildPlanAtAnchorAsync(ctx, candidateAnchor, steps, normalizedCsv, finishDeadline, ct);
+            if (probe != null)
+                return probe;
 
-            for (var i = 0; i < maxIterations; i++)
+            var coarseStep = Math.Max(stepMinutes, 60);
+
+            var linear = candidateAnchor;
+            var totalMinutesLinear = Math.Max(0, (linear - earliestAnchor).TotalMinutes);
+            var maxLinearIterations = Math.Max(1, (int)Math.Ceiling(totalMinutesLinear / coarseStep) + 1);
+
+            for (var i = 0; i < maxLinearIterations; i++)
             {
-                var plan = await BuildStagePlansFromAnchorAsync(
-                    ctx,
-                    anchor,
-                    steps,
-                    normalizedCsv,
-                    ct);
-
-                var finish = plan.Stages.Count == 0
-                    ? anchor
-                    : plan.Stages.Max(x => x.PlannedEnd);
-
-                if (finish <= finishDeadline)
-                    return plan;
-
-                anchor = anchor.AddMinutes(-stepMinutes);
-                if (anchor < earliestAnchor)
+                linear = linear.AddMinutes(-coarseStep);
+                if (linear < earliestAnchor)
                     break;
+
+                var plan = await TryBuildPlanAtAnchorAsync(ctx, linear, steps, normalizedCsv, finishDeadline, ct);
+                if (plan != null)
+                    return plan;
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Build thử plan tại 1 anchor; trả về plan nếu kịp deadline, ngược lại null.
+        /// </summary>
+        private async Task<PlanBuildResult?> TryBuildPlanAtAnchorAsync(
+            PlanningContext ctx,
+            DateTime anchor,
+            List<product_type_process> steps,
+            string normalizedCsv,
+            DateTime finishDeadline,
+            CancellationToken ct)
+        {
+            var plan = await BuildStagePlansFromAnchorAsync(
+                ctx,
+                anchor,
+                steps,
+                normalizedCsv,
+                ct);
+
+            var finish = plan.Stages.Count == 0
+                ? anchor
+                : plan.Stages.Max(x => x.PlannedEnd);
+
+            return finish <= finishDeadline ? plan : null;
         }
 
         private static bool IsFinished(task t)
@@ -1198,28 +1183,7 @@ namespace AMMS.Application.Services
             var currentOrderId = ctx.OrderId.Value;
             var currentOrderDate = DateTime.SpecifyKind(ctx.QueueDateTime, DateTimeKind.Unspecified);
 
-            var olderQueueTails = await (
-                from pr in _db.productions.AsNoTracking()
-                join o in _db.orders.AsNoTracking() on pr.order_id equals o.order_id
-                where pr.order_id != null
-                      && o.order_id != currentOrderId
-                      && (
-                            o.order_date < currentOrderDate ||
-                            (o.order_date == currentOrderDate && o.order_id < currentOrderId)
-                         )
-                let lastTaskEnd = _db.tasks.AsNoTracking()
-                    .Where(t => t.prod_id == pr.prod_id)
-                    .Select(t => (DateTime?)t.planned_end_time ?? t.end_time)
-                    .OrderByDescending(x => x)
-                    .FirstOrDefault()
-                select new
-                {
-                    queue_tail = lastTaskEnd
-                                 ?? pr.planned_start_date
-                                 ?? pr.actual_start_date
-                                 ?? pr.created_at
-                }
-            ).ToListAsync(ct);
+            var olderQueueTails = await _productionExecutionRepo.GetOlderQueueTailsAsync(currentOrderId, currentOrderDate, ct);
 
             var maxOlderTail = olderQueueTails
                 .Where(x => x.queue_tail.HasValue)
@@ -1282,9 +1246,7 @@ namespace AMMS.Application.Services
             if (!prod.sub_product_id.HasValue || prod.sub_product_id.Value <= 0)
                 return empty;
 
-            var sub = await _db.sub_products
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.id == prod.sub_product_id.Value, ct);
+            var sub = await _productionExecutionRepo.GetSubProductByIdAsync(prod.sub_product_id.Value, ct);
 
             if (sub == null || string.IsNullOrWhiteSpace(sub.product_process))
                 return empty;
@@ -1378,12 +1340,7 @@ namespace AMMS.Application.Services
                 if (!taskByProcessId.TryGetValue(stage.ProcessId, out var t))
                     continue;
 
-                var alreadyHasLog = await _db.task_logs
-                    .AsNoTracking()
-                    .AnyAsync(x =>
-                        x.task_id == t.task_id &&
-                        x.action_type == "Finished",
-                        ct);
+                var alreadyHasLog = await _productionExecutionRepo.TaskLogExistsAsync(t.task_id, "Finished", ct);
 
                 if (alreadyHasLog)
                     continue;
@@ -1394,7 +1351,7 @@ namespace AMMS.Application.Services
                     routeCodes,
                     ctx);
 
-                await _db.task_logs.AddAsync(new task_log
+                await _productionExecutionRepo.AddTaskLogAsync(new task_log
                 {
                     task_id = t.task_id,
                     scanned_code = $"SUB_PRODUCT-{subProductContext.sub_product_id}",
@@ -1405,10 +1362,10 @@ namespace AMMS.Application.Services
                     reason = null,
                     report_image_url = null,
                     material_usage_json = null
-                }, ct);
+                });
             }
 
-            await _db.SaveChangesAsync(ct);
+            await _productionExecutionRepo.SaveChangesAsync(ct);
         }
 
         private async Task<List<MachineBusyInterval>> LoadMachineBusyIntervalsAsync(
@@ -1421,38 +1378,7 @@ namespace AMMS.Application.Services
             if (string.IsNullOrWhiteSpace(key))
                 return new List<MachineBusyInterval>();
 
-            var rows = await (
-                from t in _db.tasks.AsNoTracking()
-                join p in _db.productions.AsNoTracking()
-                    on t.prod_id equals p.prod_id into pj
-                from p in pj.DefaultIfEmpty()
-
-                where t.machine != null
-                      && t.machine.Trim().ToUpper() == key
-                      && (
-                            p == null ||
-                            p.status == null ||
-                            (
-                                p.status.ToUpper() != "CANCELLED" &&
-                                p.status.ToUpper() != "COMPLETED"
-                            )
-                         )
-
-                select new
-                {
-                    Start =
-                        t.start_time
-                        ?? t.planned_start_time,
-
-                    /*
-                     * Ưu tiên actual end_time trước planned_end_time.
-                     * Nếu order cũ xong sớm thì slot được giải phóng sớm.
-                     */
-                    End =
-                        t.end_time
-                        ?? t.planned_end_time
-                }
-            ).ToListAsync(ct);
+            var rows = await _productionExecutionRepo.GetBusyIntervalsByMachineAsync(key, ct);
 
             return rows
                 .Where(x => x.Start.HasValue && x.End.HasValue)

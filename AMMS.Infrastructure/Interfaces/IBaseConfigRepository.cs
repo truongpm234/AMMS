@@ -11,6 +11,10 @@ namespace AMMS.Infrastructure.Interfaces
     {
         Task<EstimateBaseConfigDto> GetAsync(CancellationToken ct);
         Task<PaymentTermsConfig> GetPaymentTermsAsync(CancellationToken ct);
+
+        /// <summary>Đọc cấu hình ghép nhóm (config_group = "grouping").</summary>
+        Task<GroupingConfig> GetGroupingAsync(CancellationToken ct);
+
         Task UpdateAsync(UpdateEstimateBaseConfigRequest dto, CancellationToken ct);
     }
 }

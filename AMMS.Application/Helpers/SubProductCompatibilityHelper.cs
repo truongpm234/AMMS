@@ -1,7 +1,6 @@
-﻿using AMMS.Infrastructure.DBContext;
-using AMMS.Infrastructure.Entities;
+﻿using AMMS.Infrastructure.Entities;
+using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Helpers;
-using Microsoft.EntityFrameworkCore;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -136,82 +135,44 @@ public static class SubProductCompatibilityHelper
     }
 
     public static async Task<cost_estimate?> LoadAcceptedEstimateByOrderIdAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int orderId,
         CancellationToken ct)
     {
-        var req = await db.order_requests
-            .AsNoTracking()
-            .Where(x => x.order_id == orderId)
-            .OrderByDescending(x => x.order_request_id)
-            .FirstOrDefaultAsync(ct);
-
-        if (req == null)
-            return null;
-
-        cost_estimate? est = null;
-
-        if (req.accepted_estimate_id.HasValue && req.accepted_estimate_id.Value > 0)
-        {
-            est = await db.cost_estimates
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x =>
-                    x.estimate_id == req.accepted_estimate_id.Value &&
-                    x.order_request_id == req.order_request_id,
-                    ct);
-        }
-
-        est ??= await db.cost_estimates
-            .AsNoTracking()
-            .Where(x => x.order_request_id == req.order_request_id)
-            .OrderByDescending(x => x.is_active)
-            .ThenByDescending(x => x.estimate_id)
-            .FirstOrDefaultAsync(ct);
-
-        return est;
+        return await repo.GetAcceptedOrLatestEstimateByOrderIdAsync(orderId, ct);
     }
 
     public static async Task<int> ResolveOrderQtyAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int orderId,
         CancellationToken ct)
     {
-        var reqQty = await db.order_requests
-            .AsNoTracking()
-            .Where(x => x.order_id == orderId)
-            .OrderByDescending(x => x.order_request_id)
-            .Select(x => x.quantity)
-            .FirstOrDefaultAsync(ct);
+        var reqQty = await repo.GetLatestRequestQuantityValueAsync(orderId, ct);
 
         if (reqQty.HasValue && reqQty.Value > 0)
             return reqQty.Value;
 
-        var itemQty = await db.order_items
-            .AsNoTracking()
-            .Where(x => x.order_id == orderId)
-            .OrderBy(x => x.item_id)
-            .Select(x => x.quantity)
-            .FirstOrDefaultAsync(ct);
+        var itemQty = await repo.GetOrderItemQtyAsync(orderId, ct);
 
-        return itemQty > 0 ? itemQty : 1;
+        return itemQty > 0 ? (int)itemQty : 1;
     }
 
     public static async Task<SubProductStageSignature?> BuildSignatureForOrderStageAsync(
-    AppDbContext db,
+    IProductionExecutionRepository repo,
     int orderId,
     string? processPath,
     int stageQuantity,
     CancellationToken ct)
     {
-        var est = await LoadAcceptedEstimateByOrderIdAsync(db, orderId, ct);
+        var est = await LoadAcceptedEstimateByOrderIdAsync(repo, orderId, ct);
         if (est == null)
             return null;
 
-        var orderQty = await ResolveOrderQtyAsync(db, orderId, ct);
+        var orderQty = await ResolveOrderQtyAsync(repo, orderId, ct);
         var codes = ParseRoute(processPath);
 
         var unitCost = await CalculateUnitCostToStageAsync(
-            db,
+            repo,
             est.estimate_id,
             codes,
             orderQty,
@@ -365,7 +326,7 @@ public static class SubProductCompatibilityHelper
     }
 
     public static async Task<decimal> CalculateUnitCostToStageAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int estimateId,
         IReadOnlyList<string> processPathCodes,
         int orderQty,
@@ -381,17 +342,13 @@ public static class SubProductCompatibilityHelper
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var total = await db.cost_estimate_processes
-            .AsNoTracking()
-            .Where(x => x.estimate_id == estimateId)
-            .Where(x => costCodes.Contains(x.process_code.Trim().ToUpper()))
-            .SumAsync(x => x.total_cost, ct);
+        var total = await repo.SumEstimateProcessCostAsync(estimateId, costCodes, ct);
 
         return Math.Round(total / orderQty, 4);
     }
 
     public static async Task<decimal> CalculateUnitCostForFullRouteAsync(
-        AppDbContext db,
+        IProductionExecutionRepository repo,
         int estimateId,
         string? orderRouteCsv,
         int orderQty,
@@ -399,7 +356,7 @@ public static class SubProductCompatibilityHelper
     {
         var route = ParseRoute(orderRouteCsv);
         return await CalculateUnitCostToStageAsync(
-            db,
+            repo,
             estimateId,
             route,
             orderQty,

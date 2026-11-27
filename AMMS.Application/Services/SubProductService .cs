@@ -1,6 +1,5 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Common;
@@ -13,16 +12,15 @@ namespace AMMS.Application.Services
     public class SubProductService : ISubProductService
     {
         private readonly ISubProductRepository _repo;
-        private readonly AppDbContext _db;
+        private readonly ISubProductRepository _subProductRepo;
         private readonly ICloudinaryFileStorageService _cloudinaryStorage;
 
         public SubProductService(
             ISubProductRepository repo,
-            AppDbContext db,
             ICloudinaryFileStorageService cloudinaryStorage)
         {
             _repo = repo;
-            _db = db;
+            _subProductRepo = repo;
             _cloudinaryStorage = cloudinaryStorage;
         }
 
@@ -248,11 +246,7 @@ namespace AMMS.Application.Services
             if (subProductIds.Count == 0)
                 throw new ArgumentException("sub_product_ids is required");
 
-            var items = await _db.sub_products
-                .Include(x => x.product_type)
-                .Where(x => subProductIds.Contains(x.id))
-                .OrderBy(x => x.id)
-                .ToListAsync(ct);
+            var items = await _subProductRepo.GetByIdsWithProductTypeAsync(subProductIds, ct);
 
             if (items.Count == 0)
                 throw new InvalidOperationException("Không tìm thấy sub_product để tạo phiếu nhập bán thành phẩm.");
@@ -298,7 +292,7 @@ namespace AMMS.Application.Services
                 item.updated_at = now;
             }
 
-            await _db.SaveChangesAsync(ct);
+            await _subProductRepo.SaveChangesAsync(ct);
 
             return new SubProductImportReceiptBatchResponseDto
             {
@@ -348,19 +342,7 @@ namespace AMMS.Application.Services
 
             var now = AppTime.NowVnUnspecified();
 
-            var query = _db.sub_products
-                .Where(x =>
-                    x.is_active == false &&
-                    x.is_imported == false &&
-                    x.quantity > 0);
-
-            if (ids != null && ids.Count > 0)
-                query = query.Where(x => ids.Contains(x.id));
-
-            var pendings = await query
-                .OrderBy(x => x.updated_at)
-                .ThenBy(x => x.id)
-                .ToListAsync(ct);
+            var pendings = await _subProductRepo.GetPendingForImportAsync(ids, ct);
 
             var response = new ImportPendingSubProductsResponseDto
             {
@@ -438,7 +420,7 @@ namespace AMMS.Application.Services
                 });
             }
 
-            await _db.SaveChangesAsync(ct);
+            await _subProductRepo.SaveChangesAsync(ct);
 
             response.message =
                 $"Đã xử lý {pendings.Count} dòng pending. " +
@@ -512,16 +494,7 @@ namespace AMMS.Application.Services
 
             var pendingUnitCost = Math.Round(pending.unit_cost_to_stage, 4);
 
-            var candidates = await _db.sub_products
-                .Where(x =>
-                    x.id != pending.id &&
-                    x.is_active == true &&
-                    x.is_imported == true &&
-                    x.product_type_id == pending.product_type_id &&
-                    x.width == pending.width &&
-                    x.length == pending.length &&
-                    x.quantity >= 0)
-                .ToListAsync(ct);
+            var candidates = await _subProductRepo.GetMergeCandidatesAsync(pending, ct);
 
             return candidates.FirstOrDefault(x =>
             {

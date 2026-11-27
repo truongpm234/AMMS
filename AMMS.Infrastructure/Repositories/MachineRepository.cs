@@ -78,7 +78,7 @@ namespace AMMS.Infrastructure.Repositories
 
         public Task<int> CountActiveAsync() => _db.machines.AsNoTracking().CountAsync(x => x.is_active);
 
-        // ✅ status mới
+        // Trạng thái theo bộ status mới.
         public Task<int> CountRunningAsync()
             => _db.tasks.AsNoTracking()
                 .Where(t => (t.status == "Ready" || t.status == "InProgress")

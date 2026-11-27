@@ -1,5 +1,4 @@
-﻿using AMMS.Application.Interfaces;
-using AMMS.Application.Services;
+﻿using AMMS.Infrastructure.Entities;
 using AMMS.Shared.DTOs.Common;
 using AMMS.Shared.DTOs.Orders;
 using System;
@@ -15,5 +14,6 @@ namespace AMMS.Application.Interfaces
         Task<byte[]> ExportExcelAsync(int page, int pageSize, CancellationToken ct = default);
         Task<GenerateMissingMaterialPurchasePdfResponse> GeneratePurchasePdfAsync(List<long> missIds, CancellationToken ct = default);
         Task<object> RecalculateAsync(CancellationToken ct = default);
+        Task<List<AMMS.Infrastructure.Entities.AMMS.Infrastructure.Entities.missing_material>> GetActiveMissingByMaterialIdsTrackingAsync(IEnumerable<int> materialIds, CancellationToken ct = default);
     }
 }

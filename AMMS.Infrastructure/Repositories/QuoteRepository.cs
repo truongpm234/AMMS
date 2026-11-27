@@ -34,6 +34,32 @@ namespace AMMS.Infrastructure.Repositories
             await _context.SaveChangesAsync();
         }
 
+        public async Task<bool> SaveChangesAsync(CancellationToken ct = default)
+        {
+            await _context.SaveChangesAsync(ct);
+            return true;
+        }
+
+        public Task<quote?> GetByIdForRequestAndEstimateAsync(int quoteId, int orderRequestId, int estimateId, CancellationToken ct = default)
+        {
+            return _context.quotes
+                .FirstOrDefaultAsync(x =>
+                    x.quote_id == quoteId &&
+                    x.order_request_id == orderRequestId &&
+                    x.estimate_id == estimateId,
+                    ct);
+        }
+
+        public Task<quote?> GetLatestForRequestAndEstimateAsync(int orderRequestId, int estimateId, CancellationToken ct = default)
+        {
+            return _context.quotes
+                .Where(x =>
+                    x.order_request_id == orderRequestId &&
+                    x.estimate_id == estimateId)
+                .OrderByDescending(x => x.quote_id)
+                .FirstOrDefaultAsync(ct);
+        }
+
         public async Task<QuoteEmailComparePreviewResponse> BuildPreviewAsync(int requestId, CancellationToken ct = default)
         {
             if (requestId <= 0) throw new ArgumentException("requestId must be > 0");

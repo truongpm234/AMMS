@@ -8,19 +8,37 @@ namespace AMMS.Infrastructure.FileStorage
 {
     public class CloudinaryFileStorageService : ICloudinaryFileStorageService
     {
-        private readonly Cloudinary _cloudinary;
+        private readonly CloudinaryOptions _options;
+        private readonly Lazy<Cloudinary> _cloudinary;
         private readonly string _cloudName;
 
         public CloudinaryFileStorageService(IOptions<CloudinaryOptions> options)
         {
-            var account = new Account(
-                options.Value.CloudName,
-                options.Value.ApiKey,
-                options.Value.ApiSecret);
+            _options = options.Value ?? new CloudinaryOptions();
+            _cloudName = _options.CloudName;
 
-            _cloudinary = new Cloudinary(account);
-            _cloudName = options.Value.CloudName;
+            /*
+             * Lazy init: Cloudinary SDK throw ngay trong constructor nếu CloudName rỗng.
+             * Nếu khởi tạo eager, mọi service inject ICloudinaryFileStorageService sẽ
+             * KHÔNG resolve được (=> 500 toàn bộ API) chỉ vì thiếu config upload file.
+             * Chỉ throw khi thực sự upload.
+             */
+            _cloudinary = new Lazy<Cloudinary>(() =>
+            {
+                if (string.IsNullOrWhiteSpace(_options.CloudName))
+                    throw new InvalidOperationException(
+                        "Cloudinary chưa được cấu hình. Vui lòng set Cloudinary:CloudName, Cloudinary:ApiKey, Cloudinary:ApiSecret.");
+
+                var account = new Account(
+                    _options.CloudName,
+                    _options.ApiKey,
+                    _options.ApiSecret);
+
+                return new Cloudinary(account);
+            });
         }
+
+        private Cloudinary Client => _cloudinary.Value;
 
         public async Task<string> UploadAsync(Stream fileStream, string fileName, string contentType, string folder)
         {
@@ -36,7 +54,7 @@ namespace AMMS.Infrastructure.FileStorage
                     Overwrite = false
                 };
 
-                var result = await _cloudinary.UploadAsync(imageParams);
+                var result = await Client.UploadAsync(imageParams);
                 if (result.Error != null)
                     throw new Exception(result.Error.Message);
 
@@ -52,7 +70,7 @@ namespace AMMS.Infrastructure.FileStorage
                 Overwrite = false
             };
 
-            var rawResult = await _cloudinary.UploadAsync(rawParams);
+            var rawResult = await Client.UploadAsync(rawParams);
             if (rawResult.Error != null)
                 throw new Exception(rawResult.Error.Message);
 
@@ -77,7 +95,7 @@ namespace AMMS.Infrastructure.FileStorage
                 Overwrite = true
             };
 
-            var result = await _cloudinary.UploadAsync(rawParams);
+            var result = await Client.UploadAsync(rawParams);
             if (result.Error != null)
                 throw new Exception(result.Error.Message);
 
@@ -101,7 +119,7 @@ namespace AMMS.Infrastructure.FileStorage
                 Overwrite = true
             };
 
-            var result = await _cloudinary.UploadAsync(imageParams);
+            var result = await Client.UploadAsync(imageParams);
             if (result.Error != null)
                 throw new Exception(result.Error.Message);
 
@@ -111,7 +129,7 @@ namespace AMMS.Infrastructure.FileStorage
         public string BuildImageUrl(string publicId, string format = "png")
         {
             format = string.IsNullOrWhiteSpace(format) ? "png" : format.Trim().ToLowerInvariant();
-            return _cloudinary.Api.UrlImgUp.Secure(true).BuildUrl($"{publicId}.{format}");
+            return Client.Api.UrlImgUp.Secure(true).BuildUrl($"{publicId}.{format}");
         }
     }
 }

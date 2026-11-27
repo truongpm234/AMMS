@@ -39,11 +39,16 @@ namespace AMMS.Infrastructure.Repositories
             var hasNext = rows.Count > pageSize;
             if (hasNext) rows.RemoveAt(rows.Count - 1);
 
+            // Tổng số bản ghi để FE hiện được "Trang x/y".
+            var total = await _db.missing_materials.AsNoTracking().CountAsync(ct);
+
             return new PagedResultLite<MissingMaterialDto>
             {
                 Page = page,
                 PageSize = pageSize,
                 HasNext = hasNext,
+                Total = total,
+                TotalPages = (int)Math.Ceiling(total / (double)pageSize),
                 Data = rows.Select(x => new MissingMaterialDto
                 {
                     miss_id = x.miss_id,
@@ -741,6 +746,22 @@ namespace AMMS.Infrastructure.Repositories
             return row.is_buy == true
                 && row.is_active == false
                 && HasPurchasePdf(row.file_purpose);
+        }
+
+        public Task<List<AMMS.Infrastructure.Entities.AMMS.Infrastructure.Entities.missing_material>> GetActiveMissingByMaterialIdsTrackingAsync(
+            IEnumerable<int> materialIds,
+            CancellationToken ct = default)
+        {
+            var ids = (materialIds ?? Enumerable.Empty<int>()).Distinct().ToList();
+
+            if (ids.Count == 0)
+                return Task.FromResult(new List<AMMS.Infrastructure.Entities.AMMS.Infrastructure.Entities.missing_material>());
+
+            return _db.missing_materials
+                .Where(x =>
+                    ids.Contains(x.material_id) &&
+                    x.quantity > 0m)
+                .ToListAsync(ct);
         }
     }
 }

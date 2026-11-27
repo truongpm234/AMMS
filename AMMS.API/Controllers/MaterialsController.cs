@@ -1,8 +1,9 @@
-﻿using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
+﻿using AMMS.Infrastructure.Interfaces;
+using AMMS.Application.Interfaces;
 using AMMS.Infrastructure.Entities;
 using AMMS.Shared.DTOs.Materials;
 using ExcelDataReader;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Data;
@@ -12,15 +13,16 @@ namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize]
     public class MaterialsController : ControllerBase
     {
         private readonly IMaterialService _materialService;
-        private readonly AppDbContext _context;
+        private readonly IMaterialRepository _materialRepo;
 
-        public MaterialsController(IMaterialService materialService, AppDbContext context)
+        public MaterialsController(IMaterialService materialService, IMaterialRepository materialRepo)
         {
             _materialService = materialService;
-            _context = context;
+            _materialRepo = materialRepo;
         }
 
         [HttpGet("get-material-by-{id}")]
@@ -178,8 +180,7 @@ namespace AMMS.API.Controllers
                         if (string.IsNullOrWhiteSpace(code))
                             continue;
 
-                        var existingMaterial = await _context.materials
-                            .FirstOrDefaultAsync(x => x.code == code);
+                        var existingMaterial = await _materialRepo.GetByCodeTrackingAsync(code);
 
                         // =========================
                         // CREATE NEW
@@ -206,7 +207,7 @@ namespace AMMS.API.Controllers
                                 material_class = row["material_class"]?.ToString()?.Trim()
                             };
 
-                            await _context.materials.AddAsync(newMaterial);
+                            await _materialRepo.AddMaterialAsync(newMaterial);
 
                             createdCount++;
                         }
@@ -236,7 +237,7 @@ namespace AMMS.API.Controllers
                     }
                 }
 
-                await _context.SaveChangesAsync();
+                await _materialRepo.SaveChangeAsync();
 
                 return Ok(new
                 {

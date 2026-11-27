@@ -265,5 +265,12 @@ namespace AMMS.Application.Services
             var result = await _repo.RecalculateAndSaveAsync(ct);
             return result;
         }
+
+        public Task<List<AMMS.Infrastructure.Entities.AMMS.Infrastructure.Entities.missing_material>> GetActiveMissingByMaterialIdsTrackingAsync(
+            IEnumerable<int> materialIds,
+            CancellationToken ct = default)
+        {
+            return _repo.GetActiveMissingByMaterialIdsTrackingAsync(materialIds, ct);
+        }
     }
 }

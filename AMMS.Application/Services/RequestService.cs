@@ -1,6 +1,5 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Common;
@@ -21,7 +20,6 @@ namespace AMMS.Application.Services
         private readonly NotificationService _notificationService;
         private readonly IRequestRepository _requestRepo;
         private readonly IOrderRepository _orderRepo;
-        private readonly AppDbContext _db;
         private readonly ICostEstimateRepository _estimateRepo;
         private readonly IMaterialRepository _materialRepo;
         private readonly IBomRepository _bomRepo;
@@ -34,6 +32,7 @@ namespace AMMS.Application.Services
         private readonly IProductTypeRepository _productTypeRepo;
         private readonly IProductTypeProcessRepository _productTypeProcessRepo;
         private readonly IProductionSchedulingService _productionSchedulingService;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly ILogger<RequestService> _logger;
 
@@ -46,7 +45,6 @@ namespace AMMS.Application.Services
             IBomRepository bomRepo,
             IRealtimePublisher rt,
             IHubContext<RealtimeHub> hub,
-            AppDbContext db,
             IAccessService currentUser,
             IUserRepository userRepo,
             ICloudinaryFileStorageService cloudinaryStorage,
@@ -54,6 +52,7 @@ namespace AMMS.Application.Services
             IProductTypeRepository productTypeRepo,
             IProductTypeProcessRepository productTypeProcessRepo,
             IProductionSchedulingService productionSchedulingService,
+            IProductionExecutionRepository productionExecutionRepo,
             IServiceScopeFactory serviceScopeFactory,
             ILogger<RequestService> logger)
         {
@@ -63,7 +62,6 @@ namespace AMMS.Application.Services
             _estimateRepo = estimateRepo;
             _materialRepo = materialRepo;
             _bomRepo = bomRepo;
-            _db = db;
             _rt = rt;
             _hub = hub;
             _currentUser = currentUser;
@@ -73,6 +71,7 @@ namespace AMMS.Application.Services
             _productTypeRepo = productTypeRepo;
             _productTypeProcessRepo = productTypeProcessRepo;
             _productionSchedulingService = productionSchedulingService;
+            _productionExecutionRepo = productionExecutionRepo;
             _scopeFactory = serviceScopeFactory;
             _logger = logger;
         }
@@ -168,7 +167,7 @@ namespace AMMS.Application.Services
             await _requestRepo.SaveChangesAsync();
 
             await _hub.Clients.Group(RealtimeGroups.ByRole("manager"))
-                .SendAsync("consultantCreateRequest", new
+                .SendAsync(RealtimeEvents.ConsultantCreateRequest, new
                 {
                     message = $"Có yêu cầu {entity.order_request_id} cần duyệt",
                     id = entity.order_request_id
@@ -176,7 +175,12 @@ namespace AMMS.Application.Services
 
             await _notificationService.CreateNotfi(3, $"Có yêu cầu {entity.order_request_id} cần duyệt", null, entity.order_request_id, "Processing");
             //Khánh sửa signalr
-            await _hub.Clients.Group(RealtimeGroups.ByRole("manager")).SendAsync("consultantCreateRequest", new { message = $"Có yêu cầu {entity.order_request_id} cần duyệt", id = entity.order_request_id });
+            // Gửi cả tên chuẩn (consultant-create-request) và tên cũ (consultantCreateRequest).
+            var consultantCreatePayload = new { message = $"Có yêu cầu {entity.order_request_id} cần duyệt", id = entity.order_request_id };
+            await _hub.Clients.Group(RealtimeGroups.ByRole("manager"))
+                .SendAsync(RealtimeEvents.ConsultantCreateRequest, consultantCreatePayload);
+            await _hub.Clients.Group(RealtimeGroups.ByRole("manager"))
+                .SendAsync(RealtimeEvents.LegacyConsultantCreateRequest, consultantCreatePayload);
 
             await _notificationService.CreateNotfi(3, $"Có yêu cầu {entity.order_request_id} vừa được tạo", null, entity.order_request_id, "Pending");
             return new CreateRequestResponse
@@ -356,12 +360,17 @@ namespace AMMS.Application.Services
             var hasNext = list.Count > pageSize;
             var data = hasNext ? list.Take(pageSize).ToList() : list;
 
+            // Tổng số bản ghi để FE hiện được "Trang x/y".
+            var total = await _requestRepo.CountPagedAsync(consultantUserId);
+
             return new PagedResultLite<RequestPagedDto>
             {
                 Page = page,
                 PageSize = pageSize,
                 HasNext = hasNext,
-                Data = data
+                Data = data,
+                Total = total,
+                TotalPages = (int)Math.Ceiling(total / (double)pageSize)
             };
         }
 
@@ -372,30 +381,14 @@ namespace AMMS.Application.Services
 
         public async Task<ConvertRequestToOrderResponse> ConvertToOrderAsync(int requestId)
         {
-            var strategy = _db.Database.CreateExecutionStrategy();
-
-            return await strategy.ExecuteAsync(async () =>
+            return await _requestRepo.ExecuteInTransactionAsync(async ct =>
             {
-                await using var tx = await _db.Database.BeginTransactionAsync();
+                var result = await ConvertToOrderInternalAsync(requestId);
 
-                try
-                {
-                    var result = await ConvertToOrderInternalAsync(requestId);
+                if (!result.Success)
+                    throw new InvalidOperationException(result.Message ?? "Convert request to order failed.");
 
-                    if (!result.Success)
-                    {
-                        await tx.RollbackAsync();
-                        return result;
-                    }
-
-                    await tx.CommitAsync();
-                    return result;
-                }
-                catch
-                {
-                    await tx.RollbackAsync();
-                    throw;
-                }
+                return result;
             });
         }
         public async Task<RequestDetailDto?> GetInformationRequestById(int requestId, CancellationToken ct = default)
@@ -576,21 +569,12 @@ namespace AMMS.Application.Services
                 throw new InvalidOperationException($"Cannot submit when process_status = {req.process_status}");
             }
 
-            var keepIds = await _db.cost_estimates
-                .AsNoTracking()
-                .Where(x => x.order_request_id == input.request_id && x.is_active)
-                .OrderByDescending(x => x.estimate_id)
-                .Select(x => x.estimate_id)
-                .Take(2)
-                .ToListAsync();
+            var keepIds = await _estimateRepo.GetTopActiveEstimateIdsByRequestIdAsync(input.request_id, 2);
 
             if (keepIds.Count == 0)
                 throw new InvalidOperationException("No active estimate found. Please create or revise estimate before submit.");
 
-            await _db.cost_estimates
-                .Where(x => x.order_request_id == input.request_id)
-                .ExecuteUpdateAsync(setters =>
-                    setters.SetProperty(x => x.is_active, x => keepIds.Contains(x.estimate_id)));
+            await _estimateRepo.KeepOnlyEstimatesAsync(input.request_id, keepIds);
 
             var normalizedNote = string.IsNullOrWhiteSpace(input.consultant_note)
                 ? null
@@ -1147,7 +1131,6 @@ namespace AMMS.Application.Services
 
                     var scopedRequestService = scope.ServiceProvider.GetRequiredService<IRequestService>();
                     var scopedRt = scope.ServiceProvider.GetRequiredService<IRealtimePublisher>();
-                    var scopedDb = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
                     var result = await scopedRequestService.ConvertToOrderAsync(requestId);
 
@@ -1158,11 +1141,6 @@ namespace AMMS.Application.Services
                             requestId, result.Message);
                         return;
                     }
-
-                    var req = await scopedDb.order_requests
-                        .AsNoTracking()
-                        .FirstOrDefaultAsync(x => x.order_request_id == requestId);
-
                     //await _hub.Clients.Group(RealtimeGroups.ByRole("manager")).SendAsync("order-create-after-contract-approved", new { message = "Đã duyệt hợp đồng xong" });
 
                     await _hub.Clients.All.SendAsync("update-ui", new { message = "update UI" });
@@ -1342,8 +1320,7 @@ namespace AMMS.Application.Services
              */
             if (request.order_id.HasValue && request.order_id.Value > 0)
             {
-                var ord = await _db.orders
-                    .FirstOrDefaultAsync(x => x.order_id == request.order_id.Value, ct);
+                var ord = await _orderRepo.GetByIdForUpdateAsync(request.order_id.Value, ct);
 
                 if (ord == null)
                     throw new InvalidOperationException("Order not found for this request.");
@@ -1499,12 +1476,10 @@ namespace AMMS.Application.Services
         {
             using var scope = _scopeFactory.CreateScope();
 
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var orderRepo = scope.ServiceProvider.GetRequiredService<IOrderRepository>();
             var productionService = scope.ServiceProvider.GetRequiredService<IProductionService>();
 
-            var ord = await db.orders
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+            var ord = await orderRepo.GetByIdAsync(orderId);
 
             if (ord == null)
             {
@@ -1552,13 +1527,11 @@ namespace AMMS.Application.Services
         {
             using var scope = _scopeFactory.CreateScope();
 
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var orderRepo = scope.ServiceProvider.GetRequiredService<IOrderRepository>();
             var productionService = scope.ServiceProvider.GetRequiredService<IProductionService>();
             var hub = scope.ServiceProvider.GetRequiredService<IHubContext<RealtimeHub>>();
 
-            var ord = await db.orders
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+            var ord = await orderRepo.GetByIdAsync(orderId);
 
             if (ord == null)
             {
@@ -1576,17 +1549,7 @@ namespace AMMS.Application.Services
                 return;
             }
 
-            var productions = await db.productions
-                .AsNoTracking()
-                .Where(x =>
-                    x.order_id == orderId &&
-                    x.end_date == null &&
-                    (
-                        x.prod_kind == null ||
-                        x.prod_kind != "GROUP"
-                    ))
-                .OrderByDescending(x => x.prod_id)
-                .ToListAsync(ct);
+            var productions = await _productionExecutionRepo.GetOpenNonGroupProductionsByOrderIdAsync(orderId, ct);
 
             if (productions.Count == 0)
             {
@@ -1660,59 +1623,43 @@ namespace AMMS.Application.Services
         {
             using var scope = _scopeFactory.CreateScope();
 
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var orderRepo = scope.ServiceProvider.GetRequiredService<IOrderRepository>();
+            var requestRepo = scope.ServiceProvider.GetRequiredService<IRequestRepository>();
+            var productionExecutionRepo = scope.ServiceProvider.GetRequiredService<IProductionExecutionRepository>();
             var scheduling = scope.ServiceProvider.GetRequiredService<IProductionSchedulingService>();
 
-            var ord = await db.orders
-                .FirstOrDefaultAsync(x => x.order_id == orderId, ct)
+            var ord = await orderRepo.GetByIdForUpdateAsync(orderId, ct)
                 ?? throw new InvalidOperationException("Order not found");
 
             if (!ord.layout_confirmed)
                 throw new InvalidOperationException("Layout has not been confirmed");
 
-            var req = await db.order_requests
-                .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.order_id == orderId, ct)
+            var req = await requestRepo.GetByOrderIdAsync(orderId, ct)
                 ?? throw new InvalidOperationException("Order request not found for this order");
 
-            var existingProdId = await db.productions
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId && x.end_date == null)
-                .OrderByDescending(x => x.prod_id)
-                .Select(x => (int?)x.prod_id)
-                .FirstOrDefaultAsync(ct);
+            var existingProdId = await productionExecutionRepo.GetLatestOpenProductionIdByOrderIdAsync(orderId, ct);
 
             if (existingProdId.HasValue)
             {
-                var hasTasks = await db.tasks
-                    .AsNoTracking()
-                    .AnyAsync(x => x.prod_id == existingProdId.Value, ct);
+                var hasTasks = await productionExecutionRepo.HasTasksAsync(existingProdId.Value, ct);
 
                 if (hasTasks)
                 {
                     if (string.Equals(ord.status, "Scheduling", StringComparison.OrdinalIgnoreCase))
                     {
                         ord.status = "Scheduled";
-                        await db.SaveChangesAsync(ct);
+                        await orderRepo.SaveChangesAsync();
                     }
                     return;
                 }
             }
 
-            var productTypeId = await db.product_types
-                .AsNoTracking()
-                .Where(x => x.code == req.product_type)
-                .Select(x => x.product_type_id)
-                .FirstOrDefaultAsync(ct);
+            var productTypeId = await productionExecutionRepo.GetProductTypeIdByCodeAsync(req.product_type, ct);
 
             if (productTypeId <= 0)
                 throw new InvalidOperationException("product_type invalid (cannot map product_type_id)");
 
-            var item = await db.order_items
-                .AsNoTracking()
-                .Where(x => x.order_id == orderId)
-                .OrderBy(x => x.item_id)
-                .FirstOrDefaultAsync(ct);
+            var item = await productionExecutionRepo.GetFirstOrderItemAsync(orderId, ct);
 
             await scheduling.ScheduleOrderAsync(
                 orderId: orderId,
@@ -1720,14 +1667,14 @@ namespace AMMS.Application.Services
                 productionProcessCsv: item?.production_process,
                 managerId: 3);
 
-            ord = await db.orders.FirstOrDefaultAsync(x => x.order_id == orderId, ct)
+            ord = await orderRepo.GetByIdForUpdateAsync(orderId, ct)
                 ?? throw new InvalidOperationException("Order disappeared after schedule");
 
             if (string.Equals(ord.status, "Scheduling", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(ord.status, "LayoutPending", StringComparison.OrdinalIgnoreCase))
             {
                 ord.status = "Scheduled";
-                await db.SaveChangesAsync(ct);
+                await orderRepo.SaveChangesAsync();
             }
         }
 

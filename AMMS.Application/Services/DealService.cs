@@ -1,11 +1,11 @@
-﻿using AMMS.Application.Helpers;
+using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
 using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Constants;
 using AMMS.Shared.DTOs.Background;
-using AMMS.Shared.DTOs.Exceptions.AMMS.Application.Exceptions;
+using AMMS.Shared.DTOs.Exceptions;
 using AMMS.Shared.DTOs.PayOS;
 using AMMS.Shared.DTOs.Socket;
 using AMMS.Shared.Helpers;
@@ -19,7 +19,6 @@ namespace AMMS.Application.Services
 {
     public class DealService : IDealService
     {
-        private readonly AppDbContext _db;
         private readonly IRequestRepository _requestRepo;
         private readonly ICostEstimateRepository _estimateRepo;
         private readonly IConfiguration _config;
@@ -41,7 +40,6 @@ namespace AMMS.Application.Services
         public DealService(
     NotificationService notificationService,
     IHubContext<RealtimeHub> hub,
-    AppDbContext db,
     IRequestRepository requestRepo,
     ICostEstimateRepository estimateRepo,
     IConfiguration config,
@@ -58,7 +56,6 @@ namespace AMMS.Application.Services
     IBaseConfigRepository baseConfigRepo,
     IBackgroundJobClient backgroundJobClient)
     {
-        _db = db;
         _notificationService = notificationService;
         _requestRepo = requestRepo;
         _estimateRepo = estimateRepo;
@@ -276,27 +273,22 @@ namespace AMMS.Application.Services
         {
             if (currentQuoteId.HasValue && currentQuoteId.Value > 0)
             {
-                var matched = await _db.quotes
-                    .AsNoTracking()
-                    .Where(x =>
-                        x.quote_id == currentQuoteId.Value &&
-                        x.order_request_id == orderRequestId &&
-                        x.estimate_id == estimateId)
-                    .Select(x => (int?)x.quote_id)
-                    .FirstOrDefaultAsync(ct);
+                var matched = await _quoteRepo.GetByIdForRequestAndEstimateAsync(
+                    currentQuoteId.Value,
+                    orderRequestId,
+                    estimateId,
+                    ct);
 
-                if (matched.HasValue)
-                    return matched.Value;
+                if (matched != null)
+                    return matched.quote_id;
             }
 
-            return await _db.quotes
-                .AsNoTracking()
-                .Where(x =>
-                    x.order_request_id == orderRequestId &&
-                    x.estimate_id == estimateId)
-                .OrderByDescending(x => x.quote_id)
-                .Select(x => (int?)x.quote_id)
-                .FirstOrDefaultAsync(ct);
+            var latest = await _quoteRepo.GetLatestForRequestAndEstimateAsync(
+                orderRequestId,
+                estimateId,
+                ct);
+
+            return latest?.quote_id;
         }
 
         public async Task RejectDealAsync(int orderRequestId, string reason)
@@ -687,7 +679,7 @@ namespace AMMS.Application.Services
             }
 
             var backendUrl = _config["Deal:BaseUrl"]!;
-            var feBase = (_config["Deal:BaseUrlFe"] ?? "https://sep490-fe.vercel.app").TrimEnd('/');
+            var feBase = (_config["Deal:BaseUrlFe"] ?? "https://daiphuchai.vercel.app").TrimEnd('/');
 
             var actualAmount = PaymentAmountHelper.GetDepositAmount(est);
             var gatewayAmount = PaymentAmountHelper.ToGatewayAmount(actualAmount, _config);
@@ -711,9 +703,7 @@ namespace AMMS.Application.Services
                  * Check local DB trước.
                  * Trường hợp DB mới reset thì thường không có, nhưng vẫn nên check.
                  */
-                var existsLocal = await _db.payments
-                    .AsNoTracking()
-                    .AnyAsync(x => x.order_code == orderCode, ct);
+                var existsLocal = await _paymentRepo.PaymentExistsByOrderCodeAsync(orderCode, ct);
 
                 if (existsLocal)
                     continue;
@@ -802,32 +792,28 @@ namespace AMMS.Application.Services
 
             if (inputQuoteId.HasValue && inputQuoteId.Value > 0)
             {
-                q = await _db.quotes
-                    .FirstOrDefaultAsync(x =>
-                        x.quote_id == inputQuoteId.Value &&
-                        x.order_request_id == req.order_request_id &&
-                        x.estimate_id == est.estimate_id,
-                        ct);
+                q = await _quoteRepo.GetByIdForRequestAndEstimateAsync(
+                    inputQuoteId.Value,
+                    req.order_request_id,
+                    est.estimate_id,
+                    ct);
             }
 
             if (q == null &&
                 req.quote_id.HasValue &&
                 req.quote_id.Value > 0)
             {
-                q = await _db.quotes
-                    .FirstOrDefaultAsync(x =>
-                        x.quote_id == req.quote_id.Value &&
-                        x.order_request_id == req.order_request_id &&
-                        x.estimate_id == est.estimate_id,
-                        ct);
+                q = await _quoteRepo.GetByIdForRequestAndEstimateAsync(
+                    req.quote_id.Value,
+                    req.order_request_id,
+                    est.estimate_id,
+                    ct);
             }
 
-            q ??= await _db.quotes
-                .Where(x =>
-                    x.order_request_id == req.order_request_id &&
-                    x.estimate_id == est.estimate_id)
-                .OrderByDescending(x => x.quote_id)
-                .FirstOrDefaultAsync(ct);
+            q ??= await _quoteRepo.GetLatestForRequestAndEstimateAsync(
+                req.order_request_id,
+                est.estimate_id,
+                ct);
 
             if (q != null)
                 return q;
@@ -841,8 +827,8 @@ namespace AMMS.Application.Services
                 created_at = AppTime.NowVnUnspecified()
             };
 
-            await _db.quotes.AddAsync(q, ct);
-            await _db.SaveChangesAsync(ct);
+            await _quoteRepo.AddAsync(q);
+            await _quoteRepo.SaveChangesAsync(ct);
 
             return q;
         }
@@ -887,7 +873,7 @@ namespace AMMS.Application.Services
             req.quote_id = q.quote_id;
             req.accepted_estimate_id = est.estimate_id;
 
-            await _db.SaveChangesAsync(ct);
+            await _requestRepo.SaveChangesAsync();
 
             EnsureRequestHasPaymentColumnsOrThrow(req);
         }
@@ -950,7 +936,7 @@ namespace AMMS.Application.Services
             if (remainingAmount <= 0)
                 throw new InvalidOperationException("Remaining amount is already 0. No need to send remaining-payment email.");
 
-            var feBase = (_config["Deal:BaseUrlFe"] ?? "https://sep490-fe.vercel.app").TrimEnd('/');
+            var feBase = (_config["Deal:BaseUrlFe"] ?? "https://daiphuchai.vercel.app").TrimEnd('/');
             var paymentPageUrl = $"{feBase}/payment/{id}";
 
             var html = RemainingPaymentEmailTemplates.BuildOrderFinishedRemainingPaymentEmail(
@@ -970,7 +956,7 @@ namespace AMMS.Application.Services
             req.process_status = "PendingPaid";
             prod.status = "PendingPaid";
 
-            await _db.SaveChangesAsync(ct);
+            await _requestRepo.SaveChangesAsync();
 
             /*
              * Không thêm DB mới.
@@ -1332,7 +1318,7 @@ namespace AMMS.Application.Services
             }
 
             var backendUrl = _config["Deal:BaseUrl"]!;
-            var feBase = (_config["Deal:BaseUrlFe"] ?? "https://sep490-fe.vercel.app").TrimEnd('/');
+            var feBase = (_config["Deal:BaseUrlFe"] ?? "https://daiphuchai.vercel.app").TrimEnd('/');
 
             var orderCode = await GetOrCreateRemainingPayOsOrderCodeAsync(id, ct);
             var description = $"REM{id:D6}";
@@ -1522,9 +1508,7 @@ namespace AMMS.Application.Services
                  */
                 var orderCode = BuildUniquePayOsOrderCode();
 
-                var existsLocal = await _db.payments
-                    .AsNoTracking()
-                    .AnyAsync(x => x.order_code == orderCode, ct);
+                var existsLocal = await _paymentRepo.PaymentExistsByOrderCodeAsync(orderCode, ct);
 
                 if (existsLocal)
                     continue;

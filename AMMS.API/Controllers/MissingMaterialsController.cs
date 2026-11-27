@@ -1,8 +1,9 @@
-﻿using AMMS.Application.Interfaces;
+﻿using AMMS.Infrastructure.Interfaces;
+using AMMS.Application.Interfaces;
 using AMMS.Application.Services;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Shared.DTOs.Orders;
 using ExcelDataReader;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Data;
@@ -13,17 +14,18 @@ namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize]
     public class MissingMaterialsController : ControllerBase
     {
         private readonly IMissingMaterialService _service;
-        private readonly AppDbContext _context;
+        private readonly IMaterialRepository _materialRepo;
 
         public MissingMaterialsController(
             IMissingMaterialService service,
-            AppDbContext context)
+            IMaterialRepository materialRepo)
         {
             _service = service;
-            _context = context;
+            _materialRepo = materialRepo;
         }
         [HttpGet("paged")]
         public async Task<IActionResult> GetPaged(
@@ -186,9 +188,7 @@ namespace AMMS.API.Controllers
                     .Distinct()
                     .ToList();
 
-                var materials = await _context.materials
-                    .Where(x => materialIds.Contains(x.material_id))
-                    .ToListAsync(ct);
+                var materials = await _materialRepo.GetByIdsTrackingAsync(materialIds, ct);
 
                 int updatedCount = 0;
 
@@ -235,11 +235,7 @@ namespace AMMS.API.Controllers
 
                 if (successfulMaterialIds.Count > 0)
                 {
-                    var missingRows = await _context.missing_materials
-                        .Where(x =>
-                            successfulMaterialIds.Contains(x.material_id) &&
-                            x.quantity > 0m)
-                        .ToListAsync(ct);
+                    var missingRows = await _service.GetActiveMissingByMaterialIdsTrackingAsync(successfulMaterialIds, ct);
 
                     foreach (var missing in missingRows)
                     {
@@ -265,7 +261,7 @@ namespace AMMS.API.Controllers
                     }
                 }
 
-                await _context.SaveChangesAsync(ct);
+                await _materialRepo.SaveChangeAsync();
 
                 return Ok(new
                 {

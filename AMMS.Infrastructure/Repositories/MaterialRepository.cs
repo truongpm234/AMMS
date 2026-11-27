@@ -1,6 +1,7 @@
 ﻿using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
+using AMMS.Infrastructure.Models;
 using AMMS.Shared.DTOs.Common;
 using AMMS.Shared.DTOs.Materials;
 using AMMS.Shared.DTOs.Orders;
@@ -418,6 +419,107 @@ namespace AMMS.Infrastructure.Repositories
                 HasNext = hasNext,
                 Data = paged
             };
+        }
+
+        public async Task<OrderMaterialsSource?> GetOrderMaterialsSourceAsync(int orderId, CancellationToken ct = default)
+        {
+            var header = await (
+                from o in _db.orders.AsNoTracking()
+                join q in _db.quotes.AsNoTracking()
+                    on o.quote_id equals q.quote_id into qj
+                from q in qj.DefaultIfEmpty()
+
+                join r in _db.order_requests.AsNoTracking()
+                    on q.order_request_id equals r.order_request_id into rj
+                from r in rj.DefaultIfEmpty()
+
+                where o.order_id == orderId
+                select new
+                {
+                    o,
+                    r
+                }
+            ).FirstOrDefaultAsync(ct);
+
+            if (header == null || header.r == null)
+                return null;
+
+            /*
+             * Lấy order_item đầu tiên để fallback kích thước nếu request thiếu.
+             * Dùng EF.Property để tránh lỗi nếu entity order_item chưa khai báo property width_mm/length_mm.
+             */
+            var itemShape = await _db.order_items
+                .AsNoTracking()
+                .Where(x => x.order_id == orderId)
+                .OrderBy(x => x.item_id)
+                .Select(x => new
+                {
+                    item_length_mm = EF.Property<int?>(x, "length_mm"),
+                    item_width_mm = EF.Property<int?>(x, "width_mm")
+                })
+                .FirstOrDefaultAsync(ct);
+
+            return new OrderMaterialsSource
+            {
+                Order = header.o,
+                Request = header.r,
+                ItemLengthMm = itemShape?.item_length_mm,
+                ItemWidthMm = itemShape?.item_width_mm
+            };
+        }
+
+        public async Task<cost_estimate?> GetAcceptedOrLatestEstimateAsync(
+            int orderRequestId,
+            int? acceptedEstimateId,
+            CancellationToken ct = default)
+        {
+            cost_estimate? estimate = null;
+
+            if (acceptedEstimateId.HasValue && acceptedEstimateId.Value > 0)
+            {
+                estimate = await _db.cost_estimates
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(x =>
+                        x.estimate_id == acceptedEstimateId.Value &&
+                        x.order_request_id == orderRequestId,
+                        ct);
+            }
+
+            estimate ??= await _db.cost_estimates
+                .AsNoTracking()
+                .Where(x => x.order_request_id == orderRequestId)
+                .OrderByDescending(x => x.is_active)
+                .ThenByDescending(x => x.estimate_id)
+                .FirstOrDefaultAsync(ct);
+
+            return estimate;
+        }
+
+        public Task<string?> GetMaterialNameByCodeAsync(string code, CancellationToken ct = default)
+        {
+            return _db.materials
+                .AsNoTracking()
+                .Where(m => m.code == code)
+                .Select(m => m.name)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        public Task<material?> GetByCodeTrackingAsync(string code, CancellationToken ct = default)
+        {
+            return _db.materials
+                .FirstOrDefaultAsync(x => x.code == code, ct);
+        }
+
+        public Task AddMaterialAsync(material entity)
+            => _db.materials.AddAsync(entity).AsTask();
+
+        public Task<List<material>> GetByIdsTrackingAsync(IEnumerable<int> materialIds, CancellationToken ct = default)
+        {
+            var ids = (materialIds ?? Enumerable.Empty<int>()).Distinct().ToList();
+
+            return _db.materials
+                .Where(x => ids.Contains(x.material_id))
+                .ToListAsync(ct);
         }
 
         public async Task<OrderMaterialsResponse?> GetMaterialsByOrderIdAsync(int orderId, CancellationToken ct = default)

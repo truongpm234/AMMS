@@ -237,6 +237,17 @@ namespace AMMS.Infrastructure.Repositories
                 .ToListAsync(ct);
         }
 
+        public async Task KeepOnlyEstimatesAsync(int orderRequestId, IReadOnlyCollection<int> keepEstimateIds, CancellationToken ct = default)
+        {
+            var keepIds = (keepEstimateIds ?? Array.Empty<int>()).Distinct().ToList();
+
+            await _db.cost_estimates
+                .Where(x => x.order_request_id == orderRequestId)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(x => x.is_active, x => keepIds.Contains(x.estimate_id)),
+                    ct);
+        }
+
         public async Task<CostSummaryByRequestDto?> GetCostSummaryByRequestIdAsync(int requestId, CancellationToken ct = default)
         {
             return await _db.cost_estimates

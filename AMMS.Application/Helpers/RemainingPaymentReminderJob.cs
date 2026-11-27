@@ -1,18 +1,16 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Application.Services;
-using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.Constants;
 using AMMS.Shared.DTOs.Socket;
 using Microsoft.AspNetCore.SignalR;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace AMMS.Application.Helpers
 {
     public class RemainingPaymentReminderJob
     {
-        private readonly AppDbContext _db;
+        private readonly IProductionExecutionRepository _productionExecutionRepo;
         private readonly IDealService _dealService;
         private readonly IPaymentRepository _paymentRepo;
         private readonly NotificationService _notificationService;
@@ -20,14 +18,14 @@ namespace AMMS.Application.Helpers
         private readonly ILogger<RemainingPaymentReminderJob> _logger;
 
         public RemainingPaymentReminderJob(
-            AppDbContext db,
+            IProductionExecutionRepository productionExecutionRepo,
             IDealService dealService,
             IPaymentRepository paymentRepo,
             NotificationService notificationService,
             IHubContext<RealtimeHub> hub,
             ILogger<RemainingPaymentReminderJob> logger)
         {
-            _db = db;
+            _productionExecutionRepo = productionExecutionRepo;
             _dealService = dealService;
             _paymentRepo = paymentRepo;
             _notificationService = notificationService;
@@ -41,25 +39,17 @@ namespace AMMS.Application.Helpers
 
             try
             {
-                var ord = await _db.orders
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+                var ord = await _productionExecutionRepo.GetOrderNoTrackingAsync(orderId, ct);
 
                 if (ord == null)
                     return;
 
-                var req = await _db.order_requests
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.order_id == orderId, ct);
+                var req = await _productionExecutionRepo.GetRequestWithTrackingByOrderIdAsync(orderId, ct);
 
                 if (req == null)
                     return;
 
-                var prod = await _db.productions
-                    .AsNoTracking()
-                    .Where(x => x.order_id == orderId)
-                    .OrderByDescending(x => x.prod_id)
-                    .FirstOrDefaultAsync(ct);
+                var prod = await _productionExecutionRepo.GetLatestProductionByOrderIdAsync(orderId, ct);
 
                 var latestRemaining = await _paymentRepo.GetLatestByRequestIdAndTypeAsync(
                     req.order_request_id,

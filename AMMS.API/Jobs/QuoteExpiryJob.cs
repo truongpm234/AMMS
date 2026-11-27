@@ -1,8 +1,8 @@
 ﻿using AMMS.Application.Helpers;
 using AMMS.Application.Interfaces;
-using AMMS.Infrastructure.DBContext;
+using AMMS.Infrastructure.Interfaces;
+using AMMS.Infrastructure.Models;
 using AMMS.Shared.Helpers;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
@@ -10,18 +10,18 @@ namespace AMMS.API.Jobs
 {
     public class QuoteExpiryJob
     {
-        private readonly AppDbContext _db;
+        private readonly IBackgroundJobRepository _jobRepo;
         private readonly IConfiguration _config;
         private readonly IEmailService _emailService;
         private readonly ILogger<QuoteExpiryJob> _logger;
 
         public QuoteExpiryJob(
-            AppDbContext db,
+            IBackgroundJobRepository jobRepo,
             IConfiguration config,
             IEmailService emailService,
             ILogger<QuoteExpiryJob> logger)
         {
-            _db = db;
+            _jobRepo = jobRepo;
             _config = config;
             _emailService = emailService;
             _logger = logger;
@@ -37,23 +37,7 @@ namespace AMMS.API.Jobs
 
             var reason = "Từ chối deal do báo giá quá hạn 7 ngày kể từ thời điểm manager duyệt";
 
-            var expiredItems = await (
-                from req in _db.order_requests
-                where (req.process_status == "Verified" || req.process_status == "Waiting")
-                   && req.verified_at != null
-                   && req.quote_expires_at != null
-                   && req.quote_expires_at < now
-                   && !_db.payments.Any(p =>
-                        p.order_request_id == req.order_request_id
-                        && p.provider == "PAYOS"
-                        && (p.status == "PAID" || p.status == "SUCCESS"))
-                select new ExpiredItem
-                {
-                    RequestId = req.order_request_id,
-                    VerifiedAt = req.verified_at!.Value,
-                    ExpiredAt = req.quote_expires_at!.Value
-                }
-            ).ToListAsync(ct);
+            var expiredItems = await _jobRepo.GetExpiredVerifiedRequestsAsync(now, ct);
 
             if (expiredItems.Count == 0)
             {
@@ -72,16 +56,13 @@ namespace AMMS.API.Jobs
             {
                 var requestId = item.RequestId;
 
-                var req = await _db.order_requests
-                    .FirstOrDefaultAsync(x => x.order_request_id == requestId, ct);
+                var req = await _jobRepo.GetRequestTrackingByIdAsync(requestId, ct);
 
                 if (req == null)
                 {
                     _logger.LogWarning("[QuoteExpiryJob] order_request not found id={id}", requestId);
                     continue;
                 }
-
-                EnsureTracked(req);
 
                 // Chỉ reject nếu request vẫn còn Verified
                 if (!string.Equals(req.process_status, "Verified", StringComparison.OrdinalIgnoreCase) && !string.Equals(req.process_status, "Waiting", StringComparison.OrdinalIgnoreCase))
@@ -96,35 +77,23 @@ namespace AMMS.API.Jobs
                 req.process_status = "Rejected";
                 req.reason = reason;
                 req.accepted_estimate_id = null;
-                MarkModified(req);
 
                 // Reject các quote của request này nếu chưa Accepted
-                var quotes = await _db.quotes
-                    .Where(q => q.order_request_id == requestId
-                             && q.status != "Accepted")
-                    .ToListAsync(ct);
+                var quotes = await _jobRepo.GetNonAcceptedQuotesTrackingAsync(requestId, ct);
 
                 foreach (var q in quotes)
                 {
-                    EnsureTracked(q);
                     q.status = "Rejected";
-                    MarkModified(q);
                 }
 
                 // Cancel payment PENDING -> CANCELLED
-                var pendingPayments = await _db.payments
-                    .Where(p => p.order_request_id == requestId
-                             && p.provider == "PAYOS"
-                             && p.status == "PENDING")
-                    .ToListAsync(ct);
+                var pendingPayments = await _jobRepo.GetPendingPayOsPaymentsTrackingAsync(requestId, ct);
 
                 var updatedAt = AppTime.NowVnUnspecified();
                 foreach (var p in pendingPayments)
                 {
-                    EnsureTracked(p);
                     p.status = "CANCELLED";
                     p.updated_at = updatedAt;
-                    MarkModified(p);
                 }
 
                 if (!string.IsNullOrWhiteSpace(consultantEmail))
@@ -144,25 +113,13 @@ namespace AMMS.API.Jobs
                 }
             }
 
-            await _db.SaveChangesAsync(ct);
+            await _jobRepo.SaveChangesAsync(ct);
             _logger.LogInformation("[QuoteExpiryJob] Done. Updated {count} requests", expiredItems.Count);
-        }
-
-        private void EnsureTracked<T>(T entity) where T : class
-        {
-            var entry = _db.Entry(entity);
-            if (entry.State == EntityState.Detached)
-                _db.Attach(entity);
-        }
-
-        private void MarkModified<T>(T entity) where T : class
-        {
-            _db.Entry(entity).State = EntityState.Modified;
         }
 
         private static string BuildConsultantExpiredEmailHtml(
             dynamic req,
-            ExpiredItem expired,
+            ExpiredQuoteRow expired,
             string reason,
             DateTime now)
         {
@@ -229,11 +186,5 @@ namespace AMMS.API.Jobs
 </html>";
         }
 
-        private class ExpiredItem
-        {
-            public int RequestId { get; set; }
-            public DateTime VerifiedAt { get; set; }
-            public DateTime ExpiredAt { get; set; }
-        }
     }
 }
