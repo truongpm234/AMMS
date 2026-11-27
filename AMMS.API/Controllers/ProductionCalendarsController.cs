@@ -1,12 +1,14 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Shared.DTOs.Planning;
 using AMMS.Shared.DTOs.ProductionCalendars;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize]
     public class ProductionCalendarsController : ControllerBase
     {
         private readonly IProductionCalendarService _service;

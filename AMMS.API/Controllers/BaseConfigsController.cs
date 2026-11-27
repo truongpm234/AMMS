@@ -1,5 +1,6 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Shared.DTOs.Estimates;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
@@ -7,6 +8,7 @@ namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize(Policy = "admin")]
     public class BaseConfigsController : ControllerBase
     {
         private readonly IBaseConfigService _service;
@@ -20,6 +22,17 @@ namespace AMMS.API.Controllers
         public async Task<IActionResult> Get(CancellationToken ct)
         {
             var data = await _service.GetAsync(ct);
+            return Ok(data);
+        }
+
+        /// <summary>
+        /// Cấu hình ghép nhóm sản xuất (setup / changeover / giới hạn batch).
+        /// Admin dùng endpoint này để xem và chỉnh tham số thuật toán ghép nhóm.
+        /// </summary>
+        [HttpGet("grouping")]
+        public async Task<IActionResult> GetGrouping(CancellationToken ct)
+        {
+            var data = await _service.GetGroupingAsync(ct);
             return Ok(data);
         }
 

@@ -1,6 +1,7 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Shared.DTOs.Machines;
 using AMMS.Shared.Helpers;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
@@ -8,6 +9,7 @@ namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize]
     public class MachineController : ControllerBase
     {
         private readonly IMachineService _service;

@@ -3,6 +3,7 @@ using AMMS.Application.Services;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Estimates;
 using AMMS.Shared.DTOs.Planning;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using UglyToad.PdfPig.Core;
 
@@ -10,6 +11,7 @@ namespace AMMS.API.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
+    [Authorize]
     public class EstimatesController : ControllerBase
     {
         private readonly IEstimateService _service;

@@ -1,11 +1,13 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Shared.DTOs.SubProduct;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize]
     public class SubProductsController : ControllerBase
     {
         private readonly ISubProductService _service;

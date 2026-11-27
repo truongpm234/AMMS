@@ -1,6 +1,7 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Shared.DTOs.Orders;
 using AMMS.Shared.DTOs.Requests;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
@@ -8,6 +9,7 @@ namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize]
     public class LookupsController : ControllerBase
     {
         private readonly ILookupService _lookupService;
@@ -18,6 +20,7 @@ namespace AMMS.API.Controllers
         }
 
         [HttpPost("send-otp")]
+        [AllowAnonymous]
         public async Task<IActionResult> SendOtp([FromBody] OrderLookupSendOtpRequest req, CancellationToken ct)
         {
             try

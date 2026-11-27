@@ -2,12 +2,14 @@
 using AMMS.Infrastructure.DBContext;
 using AMMS.Shared.DTOs.Productions;
 using AMMS.Shared.DTOs.Productions.Groups;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class GroupProductionsController : ControllerBase
 {
     private readonly IGroupProductionService _service;
