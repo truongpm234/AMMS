@@ -18,7 +18,6 @@ namespace AMMS.Application.Services
 {
     public class EmailService : IEmailService
     {
-        private readonly SendGridSettings _settings;
         private readonly IMemoryCache _cache;
         private readonly IConfiguration _config;
         private readonly IHttpClientFactory _httpFactory;
@@ -30,13 +29,11 @@ namespace AMMS.Application.Services
         };
 
         public EmailService(
-            IOptions<SendGridSettings> options,
             IConfiguration config,
             IMemoryCache cache,
             IHttpClientFactory httpClient,
             ILogger<EmailService> logger)
         {
-            _settings = options.Value;
             _config = config;
             _cache = cache;
             _httpFactory = httpClient;
@@ -46,7 +43,7 @@ namespace AMMS.Application.Services
         public async Task SendAsync(string toEmail, string subject, string htmlContent)
         {
             var apiKey = _config["Resend:ApiKey"]?.Trim();
-            var fromEmail = (_config["Resend:FromEmail"] ?? _config["EmailSender:FromEmail"] ?? _settings.FromEmail)?.Trim();
+            var fromEmail = _config["Resend:FromEmail"]?.Trim();
             var userAgent = _config["Resend:UserAgent"]?.Trim() ?? "MES/1.0";
 
             if (string.IsNullOrWhiteSpace(apiKey))

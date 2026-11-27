@@ -1,13 +1,17 @@
 ﻿using AMMS.Application.Interfaces;
 using AMMS.Shared.DTOs.Email;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using static AMMS.Shared.DTOs.Auth.Auth;
 
 namespace AMMS.API.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [AllowAnonymous]
+    [EnableRateLimiting("otp")]
     public class OtpsController : ControllerBase
     {
         private readonly IEmailService _emailService;
@@ -65,6 +69,9 @@ namespace AMMS.API.Controllers
             return Ok(new { message = "OTP verified" });
         }
 
+        /// <summary>
+        /// Gửi OTP qua email. Body: { "phone": "user@example.com" }
+        /// </summary>
         [HttpPost("sms/send")]
         public async Task<IActionResult> Send([FromBody] SendOtpSmsRequest req, CancellationToken ct)
         {
@@ -73,7 +80,9 @@ namespace AMMS.API.Controllers
             return Ok(result);
         }
 
-        // POST: /api/auth/otp/sms/verify
+        /// <summary>
+        /// Xác thực OTP qua email. Body: { "phone": "user@example.com", "otp": "123456" }
+        /// </summary>
         [HttpPost("sms/verify")]
         public async Task<IActionResult> Verify([FromBody] VerifyOtpSmsRequest req, CancellationToken ct)
         {
