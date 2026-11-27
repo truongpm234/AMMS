@@ -7,13 +7,16 @@ using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.FileStorage;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Infrastructure.Repositories;
+using AMMS.Infrastructure.Repositories.Production;
 using AMMS.Shared.DTOs.Email;
 using AMMS.Shared.DTOs.PayOS;
 using AMMS.Shared.Helpers;
 using Hangfire;
 using Hangfire.PostgreSql;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
@@ -22,6 +25,7 @@ using QuestPDF.Infrastructure;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
@@ -67,6 +71,10 @@ var autoCompleteDeliveredCron = builder.Configuration["AutoCompleteDelivered:Cro
 var autoCancelPendingRequestEnabled = builder.Configuration.GetValue("AutoCancelPendingRequest:Enabled", true);
 var autoCancelPendingRequestCron = builder.Configuration["AutoCancelPendingRequest:Cron"] ?? "0 0 * * *";
 
+// Dọn audit_log cũ
+var auditLogCleanupEnabled = builder.Configuration.GetValue("AuditLog:CleanupEnabled", true);
+var auditLogCleanupCron = builder.Configuration["AuditLog:CleanupCron"] ?? "0 2 * * *";
+
 
 
 var dataSourceBuilder = new NpgsqlDataSourceBuilder(postgresConnStr);
@@ -83,8 +91,8 @@ builder.Services.AddDbContext<AppDbContext>((sp, options) =>
         {
             npgsqlOptions.CommandTimeout(60);
             npgsqlOptions.EnableRetryOnFailure(
-                maxRetryCount: 1,
-                maxRetryDelay: TimeSpan.FromSeconds(1),
+                maxRetryCount: 3,
+                maxRetryDelay: TimeSpan.FromSeconds(3),
                 errorCodesToAdd: null
             );
         });
@@ -104,13 +112,57 @@ builder.Services.Configure<JsonOptions>(options =>
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddMemoryCache();
 builder.Services.AddSignalR();
-var feOrigins = new[]
+
+// Global exception handler: trả ProblemDetails chuẩn, không lộ stack trace
+builder.Services.AddExceptionHandler<AMMS.API.Infrastructure.GlobalExceptionHandler>();
+builder.Services.AddProblemDetails();
+
+// Rate limiting: chống spam OTP / brute-force login
+builder.Services.AddRateLimiter(options =>
 {
-    "http://localhost:3000",
-    "http://192.168.2.220:3000",
-    "https://sep490-fe.vercel.app",
-    "https://daiphuchai.vercel.app"
-};
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+
+    // Gửi OTP: tối đa 5 lần / 5 phút cho mỗi IP
+    options.AddPolicy("otp", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: "otp:" + (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 5,
+                Window = TimeSpan.FromMinutes(5),
+                QueueLimit = 0
+            }));
+
+    // Đăng nhập / đăng ký: tối đa 20 lần / 5 phút cho mỗi IP
+    options.AddPolicy("auth", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: "auth:" + (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 20,
+                Window = TimeSpan.FromMinutes(5),
+                QueueLimit = 0
+            }));
+});
+// CORS: danh sách origin được phép, đọc từ config (Cors:AllowedOrigins)
+// để không phải sửa code khi đổi domain FE.
+var feOrigins = builder.Configuration
+    .GetSection("Cors:AllowedOrigins")
+    .Get<string[]>();
+
+if (feOrigins == null || feOrigins.Length == 0)
+{
+    // Fallback an toàn cho môi trường dev khi chưa cấu hình
+    feOrigins = new[]
+    {
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:5173"
+    };
+
+    Console.WriteLine("[CORS] Cors:AllowedOrigins chưa cấu hình, dùng fallback dev: " + string.Join(", ", feOrigins));
+}
 
 builder.Services.AddCors(options =>
 {
@@ -178,6 +230,15 @@ builder.Services.AddAuthorization(options =>
         policy.RequireClaim("roleid", "6"));
     options.AddPolicy("admin,manager", policy =>
         policy.RequireClaim("roleid", "1", "3"));
+    options.AddPolicy("staff,manager", policy =>
+        policy.RequireClaim("roleid", "6", "3"));
+
+    // Deny-by-default: mọi endpoint phải xác thực, trừ khi có [AllowAnonymous].
+    // Chỉ các endpoint tra cứu công khai (đăng ký, đăng nhập, xem giá, gửi OTP...)
+    // mới được gắn [AllowAnonymous] tường minh.
+    options.FallbackPolicy = new AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser()
+        .Build();
 });
 
 
@@ -219,7 +280,6 @@ builder.Services.AddSwaggerGen(c =>
 builder.Services.Configure<CloudinaryOptions>(
 builder.Configuration.GetSection("Cloudinary"));
 builder.Services.Configure<PayOsOptions>(builder.Configuration.GetSection("PayOS"));
-builder.Services.Configure<SendGridSettings>(builder.Configuration.GetSection("EmailSender"));
 builder.Services.ConfigureApplicationCookie(options =>
 {
     options.Cookie.SameSite = SameSiteMode.None;
@@ -305,8 +365,10 @@ builder.Services.AddScoped<IUserRepository, UserRepository>();
 builder.Services.AddScoped<IUserService, UserService>();
 builder.Services.AddScoped<JWTService>();
 builder.Services.AddScoped<GoogleAuthService>();
-builder.Services.AddScoped<ISmsOtpService, TwilioSmsOtpService>();
+// OTP được gửi qua email (Resend)
+builder.Services.AddScoped<ISmsOtpService, EmailOtpService>();
 builder.Services.AddScoped<IBaseConfigRepository, BaseConfigRepository>();
+builder.Services.AddScoped<IAuditLogRepository, AuditLogRepository>();
 builder.Services.AddScoped<IBaseConfigService, BaseConfigService>();
 builder.Services.AddScoped<IMissingMaterialService, MissingMaterialService>();
 builder.Services.AddScoped<IMissingMaterialRepository, MissingMaterialRepository>();
@@ -331,6 +393,8 @@ builder.Services.AddScoped<ISubProductService, SubProductService>();
 builder.Services.AddScoped<IGroupProductionService, GroupProductionService>();
 builder.Services.AddScoped<IStockMoveRepository, StockMoveRepository>();
 builder.Services.AddScoped<IStockMoveService, StockMoveService>();
+builder.Services.AddScoped<IProductionExecutionRepository, ProductionExecutionRepository>();
+builder.Services.AddScoped<IBackgroundJobRepository, BackgroundJobRepository>();
 builder.Services.AddScoped<DeliveryHandoverEmailJob>();
 builder.Services.AddScoped<RemainingPaymentReminderJob>();
 // Logging
@@ -353,7 +417,8 @@ if (hangfireEnableDashboard)
 {
     app.UseHangfireDashboard(hangfireDashboardPath, new DashboardOptions
     {
-        Authorization = new[] { new AllowAllDashboardAuthorizationFilter() }
+        // Chỉ admin (roleid = 1) được vào dashboard.
+        Authorization = new[] { new AMMS.API.Infrastructure.HangfireAdminAuthorizationFilter() }
     });
 }
 
@@ -410,6 +475,17 @@ if (hangfireRunServer)
                     vnTz
                 );
             }
+
+            // Dọn audit_log cũ (mặc định 365 ngày) - chạy 02:00 hằng ngày
+            if (auditLogCleanupEnabled)
+            {
+                RecurringJob.AddOrUpdate<AuditLogCleanupJob>(
+                    "audit-log-cleanup",
+                    job => job.RunAsync(CancellationToken.None),
+                    auditLogCleanupCron,
+                    vnTz
+                );
+            }
         }
         catch (Exception ex)
         {
@@ -448,12 +524,18 @@ app.UseSwaggerUI(c =>
     c.DisplayRequestDuration();
 });
 
+app.UseExceptionHandler();
+
 app.UseRouting();
 
 app.UseCors("AllowAll");
 
+app.UseRateLimiter();
+
 app.UseAuthentication();
 app.UseAuthorization();
+
+app.UseMiddleware<AMMS.API.Infrastructure.AuditLogMiddleware>();
 
 app.MapControllers();
 app.MapHub<RealtimeHub>("/hubs/realtime");
@@ -466,7 +548,7 @@ app.MapGet("/health", (IConfiguration cfg) =>
         ok = true,
         mode = isHangfire ? "hangfire" : "api"
     });
-});
+}).AllowAnonymous();
 
 app.MapGet("/internal/ping", (HttpContext ctx, IConfiguration cfg, ILogger<Program> logger) =>
 {

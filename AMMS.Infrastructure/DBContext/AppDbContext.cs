@@ -76,6 +76,9 @@ public partial class AppDbContext : DbContext
 
     public DbSet<task_link> task_links { get; set; } = null!;
 
+    /// <summary>Nhật ký thao tác hệ thống (audit trail).</summary>
+    public DbSet<audit_log> audit_log { get; set; } = null!;
+
     public DbSet<task_qty> task_qtys { get; set; } = null!;
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -630,6 +633,22 @@ public partial class AppDbContext : DbContext
             e.Property(x => x.config_key).HasMaxLength(120);
             e.Property(x => x.value_num).HasColumnType("numeric(18,6)");
             e.Property(e => e.updated_at).HasColumnType("timestamp without time zone");
+        });
+
+        modelBuilder.Entity<audit_log>(e =>
+        {
+            e.HasKey(x => x.audit_id);
+
+            // audit_id là bigserial -> DB tự sinh
+            e.Property(x => x.audit_id).ValueGeneratedOnAdd();
+
+            e.Property(x => x.old_value).HasColumnType("jsonb");
+            e.Property(x => x.new_value).HasColumnType("jsonb");
+            e.Property(x => x.created_at).HasColumnType("timestamp without time zone");
+
+            e.HasIndex(x => x.created_at).HasDatabaseName("ix_audit_log_created_at");
+            e.HasIndex(x => x.user_id).HasDatabaseName("ix_audit_log_user_id");
+            e.HasIndex(x => new { x.entity, x.entity_id }).HasDatabaseName("ix_audit_log_entity");
         });
 
         modelBuilder.Entity<missing_material>(entity =>
