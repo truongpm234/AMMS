@@ -33,19 +33,30 @@ Thumbs.db
 # App settings & Secrets (IMPORTANT)
 ############################################
 
-# Ignore ALL appsettings files
+# Ignore appsettings chứa secret thật
 appsettings.json
-appsettings.*.json
+appsettings.Local.json
+appsettings.Production.json
+**/appsettings.json
+**/appsettings.Local.json
+**/appsettings.Production.json
 
 # Ignore secrets / config files in ANY subfolder
 **/appsettings.json
-**/appsettings.*.json
+**/appsettings.Local.json
+**/appsettings.Production.json
 
 # Environment variables
 .env
 .env.*
 **/.env
 **/.env.*
+*.env
+**/*.env
+
+# Tài liệu / artifact không commit
+Requirement_SEP490_SP26.docx
+swagger-live.json
 
 # Secrets / keys
 **/*secret*.json
