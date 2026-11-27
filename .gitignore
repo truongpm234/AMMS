@@ -57,6 +57,8 @@ appsettings.Production.json
 # Tài liệu / artifact không commit
 Requirement_SEP490_SP26.docx
 swagger-live.json
+CREDENTIALS.md
+**/CREDENTIALS.md
 
 # Secrets / keys
 **/*secret*.json
