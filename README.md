@@ -6,26 +6,21 @@ capacity-aware production scheduling, shop-floor execution via QR codes, and out
 
 > **Stack:** .NET 8 · ASP.NET Core Web API · PostgreSQL · EF Core · SignalR · Hangfire
 >
-> **Docs policy:** this README is the single source of truth for integration. Run the app and
-> use Swagger at `/swagger` for the authoritative endpoint contract — the generated schema is
-> always newer than prose.
+> Run the app and use Swagger at `/swagger` for the authoritative endpoint contract — the
+> generated schema is always newer than this document.
 
 ---
 
-## Table of contents
+## Contents
 
 1. [Tech stack](#1-tech-stack)
 2. [Solution layout](#2-solution-layout)
 3. [Features](#3-features)
 4. [Getting started](#4-getting-started)
-5. [Configuration](#5-configuration)
-6. [Database](#6-database)
-7. [API conventions](#7-api-conventions)
-8. [Deposit flow (PayOS)](#8-deposit-flow-payos)
-9. [Realtime (SignalR)](#9-realtime-signalr)
-10. [Testing](#10-testing)
-11. [Operational notes](#11-operational-notes)
-12. [Contributing](#12-contributing)
+5. [API conventions](#5-api-conventions)
+6. [Deposit flow (PayOS)](#6-deposit-flow-payos)
+7. [Realtime (SignalR)](#7-realtime-signalr)
+8. [Operational notes](#8-operational-notes)
 
 ---
 
@@ -88,7 +83,7 @@ Consultant → Planning manager → Board of directors. Each transition is audit
 ### 3.3 Scheduling and group formation
 
 - **Scheduling** accounts for machine capacity, business hours, lunch break, public holidays,
-  and configurable lead-time rules (see the `Scheduling` config section).
+  and configurable lead-time rules.
 - **Group formation** uses a greedy algorithm that minimises setup cost across compatible jobs.
   Rules are read from the database at runtime, not hardcoded.
 
@@ -106,15 +101,15 @@ Consultant → Planning manager → Board of directors. Each transition is audit
 - SignalR pushes order, machine, and alert state changes.
 - Transactional email via **Resend**.
 - **One-time passwords are delivered by email only** — SMS delivery was removed.
-- Six recurring background jobs (auto-start production, auto-cancel stale orders, auto-complete
-  delivered orders, quote expiry, payment reminders, audit-log retention).
+- Recurring background jobs handle production start, stale-order cancellation, delivery
+  completion, quote expiry, payment reminders, and audit-log retention.
 
 ### 3.6 Audit log
 
 - A middleware records every mutating request (`POST`/`PUT`/`PATCH`/`DELETE`) with actor, route,
   status code, latency, and correlation id.
 - Sensitive fields (password, token, OTP, API key) are **masked before persistence**.
-- Rows older than `AuditLog:RetentionDays` (default 365) are purged by a nightly job.
+- Old rows are purged on a schedule.
 
 ---
 
@@ -126,29 +121,13 @@ Consultant → Planning manager → Board of directors. Each transition is audit
 - A reachable PostgreSQL instance (local or hosted)
 - Optional: Docker, if you prefer a containerised database
 
-### Clone and build
+### Build and run
 
 ```bash
 git clone <your-repository-url>
 cd AMMS
 dotnet restore
 dotnet build
-```
-
-### Configure
-
-Copy the committed template if present, then fill in your own values:
-
-```bash
-cp render-env.env .env    # never commit the result
-```
-
-In development the simplest path is `AMMS.API/appsettings.Development.json` (git-ignored).
-See [section 5](#5-configuration) for the full key reference.
-
-### Run
-
-```bash
 dotnet run --project AMMS.API
 ```
 
@@ -159,112 +138,40 @@ dotnet run --project AMMS.API
 | `http://localhost:5233/health` | Liveness/readiness probe |
 | `http://localhost:5233/hangfire` | Hangfire dashboard (admin only) |
 
-Startup fails fast if `Jwt:Key` is missing or shorter than 32 characters.
+### Configuration
 
----
+All settings are supplied through configuration — `appsettings.json`, environment variables, or
+user-secrets. **Nothing is committed**: `appsettings*.json` and `*.env` files are git-ignored, so
+you must provide your own values before the API will start.
 
-## 5. Configuration
+Environment variables use a double underscore in place of the section separator:
+`SomeSection:SomeKey` becomes `SomeSection__SomeKey`.
 
-Configuration follows standard ASP.NET Core precedence. **Environment variables override JSON**,
-using a double underscore in place of the section separator: `Jwt:Key` → `Jwt__Key`.
+The keys you will need group into: database connections, JWT signing, email delivery, payment
+gateway, file storage, Google OAuth, CORS origins, and background-job tuning. The exact key names
+are documented by the `appsettings` template you receive with the deployment — treat that template
+as the reference rather than this document.
 
-### Required in every environment
+> Startup fails fast if the JWT signing key is missing or too short. That is intentional: booting
+> with a guessable key is worse than not booting.
 
-| Key | Notes |
-|---|---|
-| `ConnectionStrings__DefaultConnection` | PostgreSQL connection string for application data |
-| `ConnectionStrings__HangfireConnection` | May reuse the same database; a separate schema is used |
-| `Jwt__Key` | ≥ 32 characters. Rotating this invalidates all issued tokens |
-| `Jwt__Issuer`, `Jwt__Audience` | Must match between issuing and validating deployment |
-| `Jwt__ExpireMinutes` | Token lifetime in minutes |
-
-### Integrations
-
-| Key group | Purpose |
-|---|---|
-| `Resend__ApiKey`, `Resend__BaseUrl`, `Resend__FromEmail`, `Resend__UserAgent` | Outbound email |
-| `Otp__ExpiryMinutes`, `Otp__MaxAttempts` | OTP lifetime and attempt cap |
-| `PayOS__ClientId`, `PayOS__ApiKey`, `PayOS__ChecksumKey` | Payment gateway credentials |
-| `PayOS__BaseUrl`, `PayOS__WebhookUrl` | Gateway base URL and public webhook target |
-| `PayOS__UseTestAmountDivider`, `PayOS__TestAmountDivider` | Shrink amounts in non-production so testers pay a token sum |
-| `Cloudinary__CloudName`, `Cloudinary__ApiKey`, `Cloudinary__ApiSecret` | Media storage |
-| `GoogleAuth__ClientId` | Must equal the Google OAuth client id registered for your frontend origin |
-| `TaskQr__Secret` | Signing key for task QR payloads |
-| `KeepAlive__Secret` | Guards the keep-alive endpoint |
-
-### Routing and links
-
-| Key | Purpose |
-|---|---|
-| `Cors__AllowedOrigins` | Array of allowed browser origins. Falls back to localhost entries when unset |
-| `Deal__BaseUrl`, `Deal__BaseUrlFe` | Backend and frontend base URLs used when composing links in emails |
-| `Deal__ConsultantEmail` | Fallback recipient for consultant notifications |
-| `App__ResetPasswordUrl`, `App__RunEmailDispatcher` | Password-reset landing page; toggle for the in-process email dispatcher |
-
-### Background jobs
-
-| Key | Purpose |
-|---|---|
-| `Hangfire__EnableDashboard`, `Hangfire__RunServer`, `Hangfire__WorkerCount` | Dashboard and worker tuning |
-| `Hangfire__SchemaName`, `Hangfire__DashboardPath` | Storage schema and mount path |
-| `Hangfire__SchedulePollingSeconds`, `Hangfire__QueuePollSeconds`, `Hangfire__InvisibilityTimeoutMinutes` | Polling and retry timing |
-| `AutoStartProduction__Enabled` / `__Cron` | Starts scheduled production runs |
-| `AutoSendDeal__Enabled` / `__Cron` | Sends approved quotes |
-| `AutoCompleteDelivered__Enabled` / `__Cron` | Closes delivered orders |
-| `AutoCancelPendingRequest__Enabled` / `__Cron` | Cancels stale pending requests |
-| `AuditLog__RetentionDays`, `AuditLog__CleanupEnabled`, `AuditLog__CleanupCron` | Audit retention and purge schedule |
-
-### Scheduling rules
-
-`Scheduling__*` keys tune capacity planning without a redeploy. The notable ones:
-
-| Key | Effect |
-|---|---|
-| `Scheduling__shift_start_hour`, `Scheduling__shift_hours_per_day`, `Scheduling__shift_end_hour` | Working window |
-| `Scheduling__work_on_sunday` | Whether Sunday is productive |
-| `Scheduling__order_gap_minutes` | Changeover buffer between orders |
-| `Scheduling__enforce_fifo_by_order_date` | Queue strictly by order date |
-| `Scheduling__InitialLeadMinutes`, `Scheduling__MinimumPlanningLeadMinutes`, `Scheduling__UrgentLeadFloorMinutes` | Lead-time floors |
-| `Scheduling__DueDateSafetyHours`, `Scheduling__DeliveryCutoffHour` | Commit-time buffers |
-| `Scheduling__AnchorSearchStepMinutes` | Granularity used when searching for a start slot |
-| `Scheduling__LongRouteStageThreshold`, `Scheduling__LongRouteExtraLeadMinutes` | Extra lead time for long process routes |
-| `Scheduling__LargeOrderQtyThreshold`, `Scheduling__LargeSheetsThreshold`, `Scheduling__LargeOrderExtraLeadMinutes` | Extra lead time for large runs |
-| `Scheduling__HighPlateThreshold`, `Scheduling__HighPlateExtraLeadMinutes` | Extra lead time for plate-heavy jobs |
-
-> Credentials must never be committed. Keep `appsettings.json`, `appsettings.*.json` containing
-> secrets, and any `*.env` file out of version control — `.gitignore` already covers them.
-> For local development prefer `dotnet user-secrets` over editing JSON files.
-
----
-
-## 6. Database
+### Database
 
 The project does **not** use EF Core migrations. The schema is provisioned out of band and the
 entities map onto it.
 
-### ⚠️ Never run
-
 ```bash
-dotnet ef migrations add <name>   # would scaffold a script recreating every table
-dotnet ef database update         # would apply that script to your database
+# Do not run these — they would scaffold and apply a script recreating every table
+dotnet ef migrations add <name>
+dotnet ef database update
 ```
 
-### Supplementary scripts
-
-| File | Purpose |
-|---|---|
-| `sql/audit_log.sql` | Creates the `audit_log` table and its indexes. Run once with a privileged role |
-| `sql/audit_log_cleanup.sql` | Removes rows that predate a masked-field policy change |
-
-### Entity conventions
-
-- Table and column names are `snake_case`; map them explicitly in `AppDbContext`.
-- Every entity exposes a concurrency token where concurrent updates are plausible.
-- `audit_log` is append-only from the application's perspective; only the retention job deletes from it.
+Supplementary scripts live in `sql/` (for example the audit-log table and a one-off cleanup script).
+Run them once with a privileged role.
 
 ---
 
-## 7. API conventions
+## 5. API conventions
 
 ### Base and authentication
 
@@ -284,42 +191,12 @@ The JWT carries a numeric `roleid` claim that drives every authorization policy:
 | 5 | Customer |
 | 6 | Shop-floor staff |
 
-A token whose `roleid` cannot be resolved is issued with the value `0` and will satisfy **no**
-policy — such a user can authenticate but cannot read or write anything.
+A token whose `roleid` cannot be resolved is issued with the value `0` and satisfies **no** policy —
+such a user can authenticate but cannot read or write anything.
 
-### Anonymous endpoints
-
-`POST /login`, `POST /login-with-google`, `POST /register`, `POST /forgot-password`,
-`POST /reset-password`, `POST /api/Otps/*`, `POST /api/Lookups/send-otp`,
-`POST /api/Payments/receipt/*`, `POST /api/payos/webhook`, `GET /health`.
-
-Everything else requires a valid bearer token and an authorized role.
-
-### Rate limiting
-
-Two named policies exist:
-
-- **`otp`** — applied to OTP issuance and verification.
-- **`auth`** — applied to login and registration.
-
-Deposit-eligibility reads are intentionally *not* rate limited so the UI can re-poll safely.
-
-### Errors
-
-All failures return RFC 7807 `ProblemDetails`:
-
-```json
-{
-  "status": 400,
-  "title": "Validation failed",
-  "detail": "estimate_id is required",
-  "error_code": "VALIDATION_ERROR",
-  "trace_id": "0HN7..."
-}
-```
-
-`error_code` is stable and machine-readable — branch on it, not on `title` or `detail`.
-`trace_id` matches the server log entry for that request.
+Anonymous endpoints cover login, registration, password reset, OTP delivery, receipt downloads,
+the payment webhook, and the health probe. Everything else requires a bearer token and an
+authorized role.
 
 ### Date and time
 
@@ -329,7 +206,7 @@ as UTC+7. This is deliberate: the factory operates in a single time zone.
 
 ---
 
-## 8. Deposit flow (PayOS)
+## 6. Deposit flow (PayOS)
 
 This is the flow most integrators get wrong, so it is spelled out end to end.
 
@@ -393,7 +270,7 @@ integrations against it — use the `payos-deposit` endpoint above.
 
 ---
 
-## 9. Realtime (SignalR)
+## 7. Realtime (SignalR)
 
 ### Connecting
 
@@ -422,59 +299,23 @@ The method is **`JoinByRole`**, not `JoinRole`. Calling a non-existent method th
 
 Event names live in one shared constants class and use **kebab-case**
 (`update-ui`, `consultant-create-request`, …). During the migration window the server also emits the
-old PascalCase names so older clients keep working; the `[Obsolete]` attributes on those constants
-mark them for removal.
+old PascalCase names so older clients keep working.
 
 ---
 
-## 10. Testing
+## 8. Operational notes
 
-```bash
-dotnet test AMMS.sln
-```
-
-Current coverage is intentionally narrow and focused on logic that is easy to get silently wrong:
-
-| Test suite | What it protects |
-|---|---|
-| `GreedyGroupFormationTests` | Grouping produces the expected minimum-setup-cost clustering |
-| `WorkCalendarTests` | Working-hour arithmetic across lunch breaks, holidays, and Sunday rules |
-| `PayOsReturnDecisionTests` | Return/cancel/webhook decisioning, including duplicate and out-of-order callbacks |
-
-New pure logic — especially anything touching money, dates, or state transitions — should ship with a
-test. Repository and controller code is exercised through integration testing rather than mocked
-unit tests.
-
----
-
-## 11. Operational notes
-
-- **Deploying**: supply every required key as an environment variable using `__` separators.
-  A startup validation step fails the process when `Jwt:Key` is absent, which is preferable to
-  booting with a guessable signing key.
-- **CORS**: production must set `Cors__AllowedOrigins` to the real frontend origin(s). Without it the
-  service falls back to localhost origins and browser calls from the deployed frontend will fail.
-- **Google login**: `GoogleAuth__ClientId` must match the OAuth client, and the deployed frontend
-  origin must be listed under *Authorized JavaScript origins* in the Google Cloud console. A
-  mismatch surfaces as a token-audience error, not as a credentials error.
-- **Hangfire**: the dashboard is restricted to the admin role. Keep `Hangfire__RunServer` true on
-  exactly one instance if you ever scale horizontally, otherwise jobs run twice.
-- **Audit retention**: purging is cron-driven and timezone-stable; changing `AuditLog__RetentionDays`
-  takes effect on the next run, not retroactively for the current day.
-- **PayOS test mode**: `PayOS__UseTestAmountDivider` lets non-production environments charge a token
-  amount. Never enable it in production.
-
----
-
-## 12. Contributing
-
-1. Branch from `main`.
-2. Keep `dotnet build` at **0 errors** and `dotnet test` green.
-3. Match the existing layering rules (section 2) — a PR that puts EF queries in a service will be
-   asked to move them.
-4. Write commit messages in Conventional Commits style: `feat(scope): …`, `fix(scope): …`,
-   `refactor(scope): …`, `chore: …`.
-5. Do not commit credentials, connection strings, generated swagger dumps, or large binary documents.
+- **Deploying**: supply every required setting as an environment variable. A startup validation
+  step fails the process when the JWT signing key is absent.
+- **CORS**: production must whitelist the real frontend origin(s). Without it the service falls
+  back to localhost origins and browser calls from the deployed frontend will fail.
+- **Google login**: the OAuth client id must match the value configured for the deployment, and the
+  deployed frontend origin must be listed under *Authorized JavaScript origins* in the Google Cloud
+  console. A mismatch surfaces as a token-audience error, not as a credentials error.
+- **Hangfire**: the dashboard is restricted to the admin role. Keep the server enabled on exactly
+  one instance if you ever scale horizontally, otherwise jobs run twice.
+- **PayOS test mode**: a divider setting lets non-production environments charge a token amount.
+  Never enable it in production.
 
 ---
 
