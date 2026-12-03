@@ -1,8 +1,14 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations.Schema;
 
 namespace AMMS.Infrastructure.Entities;
 
+/*
+ * Bảng thật là "AMMS_DB.roles" (số nhiều). Khai báo [Table] tường minh
+ * để không phụ thuộc vào tên DbSet trong AppDbContext.
+ */
+[Table("roles", Schema = "AMMS_DB")]
 public partial class role
 {
     public int role_id { get; set; }

@@ -138,9 +138,28 @@ namespace AMMS.Infrastructure.Repositories
             return _db.users.OrderBy(u => u.user_id).SingleOrDefault(u => u.email == email);
         }
 
-        public async Task<List<user>> GetAllUser()
+        public async Task<List<UserListItemDto>> GetAllUser()
         {
-            return await _db.users.ToListAsync();
+            /*
+             * Projection ngay trong SQL: không load navigation property và
+             * không bao giờ đọc password_hash ra khỏi DB.
+             */
+            return await _db.users
+                .AsNoTracking()
+                .OrderBy(u => u.user_id)
+                .Select(u => new UserListItemDto
+                {
+                    user_id = u.user_id,
+                    username = u.username,
+                    email = u.email,
+                    full_name = u.full_name,
+                    phone_number = u.phone_number,
+                    role_id = u.role_id,
+                    role_name = u.role != null ? u.role.role_name : null,
+                    is_active = u.is_active,
+                    created_at = u.created_at
+                })
+                .ToListAsync();
         }
 
         public async Task<user?> GetByIdAsync(int userId, CancellationToken ct = default)

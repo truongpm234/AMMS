@@ -422,7 +422,13 @@ if (hangfireEnableDashboard)
     });
 }
 
-var vnTz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
+// Timezone ID khác nhau giữa Windows ("SE Asia Standard Time") và Linux ("Asia/Ho_Chi_Minh").
+// Thử lần lượt, cuối cùng fallback UTC để app không chết lúc khởi động.
+var vnTz = TimeZoneInfo.TryFindSystemTimeZoneById("Asia/Ho_Chi_Minh", out var tzAsia)
+    ? tzAsia
+    : TimeZoneInfo.TryFindSystemTimeZoneById("SE Asia Standard Time", out var tzWin)
+        ? tzWin
+        : TimeZoneInfo.Utc;
 
 if (hangfireRunServer)
 {

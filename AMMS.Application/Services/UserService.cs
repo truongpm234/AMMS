@@ -56,7 +56,7 @@ namespace AMMS.Application.Services
             return await _userRepository.GetByIdAsync(user_id);
         }
 
-        public async Task<List<user>> GetAllUser()
+        public async Task<List<UserListItemDto>> GetAllUser()
         {
             return await _userRepository.GetAllUser();
         }

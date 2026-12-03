@@ -9,7 +9,7 @@ namespace AMMS.Infrastructure.Interfaces
         Task<UserRegisterResponseDto> CreateNewUser(UserRegisterRequestDto req);
         Task<user?> GetUserForGoogleAuth(string email, string name);
         Task<user?> UpdateCreateUser(UserUpdateCreateDto new_user, int? user_id);
-        Task<List<user>> GetAllUser();
+        Task<List<UserListItemDto>> GetAllUser();
         Task<user?> GetUserByEmail(string email);
         Task<bool> ResetPassword(string newPassword, string email);
         Task<user?> GetByIdAsync(int userId, CancellationToken ct = default);
