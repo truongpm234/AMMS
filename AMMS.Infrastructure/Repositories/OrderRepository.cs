@@ -164,7 +164,7 @@ namespace AMMS.Infrastructure.Repositories
                 {
                     ordersWithBom = bomLines.Select(x => x.OrderId).ToHashSet();
 
-                    var today = DateTime.SpecifyKind(DateTime.UtcNow.Date, DateTimeKind.Unspecified);
+                    var today = AppTime.NowVnUnspecified().Date;
                     var historyStart = DateTime.SpecifyKind(today.AddDays(-30), DateTimeKind.Unspecified);
                     var historyEndExclusive = DateTime.SpecifyKind(today.AddDays(1), DateTimeKind.Unspecified);
 
@@ -858,11 +858,13 @@ namespace AMMS.Infrastructure.Repositories
 
         public async Task<string> DeleteDesignFilePath(int orderRequestId)
         {
-            var designFilePath = _db.order_requests.SingleOrDefault(f => f.order_request_id == orderRequestId);
+            var designFilePath = await _db.order_requests
+                .FirstOrDefaultAsync(f => f.order_request_id == orderRequestId);
+
             if (designFilePath != null)
             {
                 designFilePath.design_file_path = "";
-                _db.SaveChanges();
+                await _db.SaveChangesAsync();
                 return "Delete Success";
             }
             return "Delete False";
@@ -883,7 +885,7 @@ namespace AMMS.Infrastructure.Repositories
             {
                 await using var tx = await _db.Database.BeginTransactionAsync(ct);
 
-                var now = DateTime.SpecifyKind(DateTime.UtcNow, DateTimeKind.Unspecified);
+                var now = AppTime.NowVnUnspecified();
 
                 // 1) Load material (tracked)
                 var material = await _db.materials
@@ -944,7 +946,7 @@ namespace AMMS.Infrastructure.Repositories
                     select b.material_id!.Value
                 ).Distinct().ToListAsync(ct);
 
-                var today = DateTime.SpecifyKind(DateTime.UtcNow.Date, DateTimeKind.Unspecified);
+                var today = AppTime.NowVnUnspecified().Date;
                 var historyStart = DateTime.SpecifyKind(today.AddDays(-30), DateTimeKind.Unspecified);
                 var historyEndExclusive = DateTime.SpecifyKind(today.AddDays(1), DateTimeKind.Unspecified);
 

@@ -2,6 +2,7 @@
 using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.User;
+using AMMS.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.Infrastructure.Repositories
@@ -14,10 +15,33 @@ namespace AMMS.Infrastructure.Repositories
 
         public async Task<UserLoginResponseDto?> GetUserByUsernamePassword(UserLoginRequestDto req)
         {
+            /*
+             * Bảng users KHÔNG có unique index trên email (chỉ username là unique),
+             * nên một email có thể gắn với nhiều tài khoản khác role — ví dụ
+             * "khanhtnse184544@fpt.edu.vn" vừa là executive_in vừa là admin.
+             *
+             * Query cũ không có OrderBy nên thứ tự dòng do PostgreSQL quyết định:
+             * đăng nhập bằng email có thể trả về nhầm tài khoản role thấp -> 403
+             * ở các endpoint yêu cầu policy admin/manager.
+             *
+             * Ưu tiên: khớp username chính xác trước, sau đó mới tới email;
+             * trong cùng nhóm lấy user_id nhỏ nhất để kết quả ổn định.
+             */
             var user = await _db.users
-                .FirstOrDefaultAsync(u => u.username == req.user_name || u.email == req.email);
+                .Where(u => u.username == req.user_name || u.email == req.email)
+                .OrderBy(u => u.username == req.user_name ? 0 : 1)
+                .ThenBy(u => u.user_id)
+                .FirstOrDefaultAsync();
 
             if (user == null)
+                return null;
+
+            /*
+             * BCrypt.Verify ném ArgumentNullException khi hash null (user tạo qua
+             * Google hoặc admin tạo không đặt mật khẩu) -> 500 thay vì 401.
+             * Coi như sai mật khẩu.
+             */
+            if (string.IsNullOrEmpty(user.password_hash) || string.IsNullOrEmpty(req.password))
                 return null;
 
             bool isValidPassword = BCrypt.Net.BCrypt.Verify(
@@ -38,12 +62,38 @@ namespace AMMS.Infrastructure.Repositories
 
         public async Task<UserRegisterResponseDto> CreateNewUser(UserRegisterRequestDto req)
         {
+            /*
+             * users.username có unique index. Không kiểm tra trước sẽ khiến
+             * SaveChangesAsync ném DbUpdateException (23505) -> 500 thay vì
+             * một phản hồi nghiệp vụ bình thường.
+             */
+            var usernameTaken = await _db.users
+                .AsNoTracking()
+                .AnyAsync(u => u.username == req.user_name);
+
+            if (usernameTaken)
+            {
+                return new UserRegisterResponseDto
+                {
+                    status = "Register Failed",
+                };
+            }
+
+            // BCrypt.HashPassword(null) ném ArgumentNullException -> 500.
+            if (string.IsNullOrEmpty(req.password))
+            {
+                return new UserRegisterResponseDto
+                {
+                    status = "Register Failed",
+                };
+            }
+
             var pass_hash = BCrypt.Net.BCrypt.HashPassword(req.password);
             var newUser = new user();
             newUser.username = req.user_name;
             newUser.password_hash = pass_hash;
             newUser.full_name = req.full_name;
-            newUser.created_at = DateTime.Now;
+            newUser.created_at = AppTime.NowVnUnspecified();
             newUser.is_active = true;
             newUser.role_id = 6;
             newUser.phone_number = req.phone_number;
@@ -63,15 +113,37 @@ namespace AMMS.Infrastructure.Repositories
 
         public async Task<user?> GetUserForGoogleAuth(string email, string name)
         {
-            var exitUser = _db.users.SingleOrDefault(u => u.email == email);
+            /*
+             * Dùng FirstOrDefault thay SingleOrDefault: bảng users KHÔNG có unique
+             * constraint trên email, nên có thể tồn tại nhiều dòng cùng email.
+             * SingleOrDefault sẽ ném InvalidOperationException -> 500 khi login Google.
+             * Lấy user_id nhỏ nhất để kết quả ổn định giữa các lần gọi.
+             */
+            var exitUser = await _db.users
+                .OrderBy(u => u.user_id)
+                .FirstOrDefaultAsync(u => u.email == email);
+
             var newUser = new user();
             if (exitUser == null)
             {
+                /*
+                 * users.username có unique index. Nếu đã tồn tại một tài khoản
+                 * dùng username = email này (ví dụ user tạo tay trước đó nhưng
+                 * cột email để trống), SaveChangesAsync sẽ ném 23505 -> 500.
+                 * Kiểm tra trước và trả null để controller báo lỗi rõ ràng.
+                 */
+                var usernameTaken = await _db.users
+                    .AsNoTracking()
+                    .AnyAsync(u => u.username == email);
+
+                if (usernameTaken)
+                    return null;
+
                 newUser.email = email;
                 newUser.username = email;
                 newUser.password_hash = "null123";
                 newUser.full_name = name;
-                newUser.created_at = DateTime.Now;
+                newUser.created_at = AppTime.NowVnUnspecified();
                 newUser.is_active = true;
                 newUser.role_id = 5;
                 _db.users.Add(newUser);
@@ -83,7 +155,9 @@ namespace AMMS.Infrastructure.Repositories
 
         public async Task<user?> UpdateCreateUser(UserUpdateCreateDto new_user, int? user_id)
         {
-            var updateUser = _db.users.SingleOrDefault(u => u.user_id == user_id);
+            var updateUser = await _db.users
+                .FirstOrDefaultAsync(u => u.user_id == user_id);
+
             try
             {
                 if (updateUser != null)
@@ -94,21 +168,35 @@ namespace AMMS.Infrastructure.Repositories
                     updateUser.full_name = new_user.full_name ?? updateUser.full_name;
                     updateUser.role_id = new_user.role_id ?? updateUser.role_id;
                     updateUser.is_active = new_user.is_active ?? updateUser.is_active;
-                    updateUser.role_id = new_user.role_id ?? updateUser.role_id;
-                    updateUser.is_active = new_user.is_active ?? updateUser.is_active;
                     _db.users.Update(updateUser);
                     await _db.SaveChangesAsync();
                     return updateUser;
                 }
                 else
                 {
+                    /*
+                     * users.username có unique index. Kiểm tra trùng trước khi
+                     * insert để trả lỗi nghiệp vụ thay vì DbUpdateException -> 500.
+                     */
+                    var usernameTaken = await _db.users
+                        .AsNoTracking()
+                        .AnyAsync(u => u.username == new_user.user_name);
+
+                    if (usernameTaken)
+                        return null;
+
                     var newUser = new user();
                     newUser.email = new_user.user_email;
                     newUser.username = new_user.user_name;
-                    newUser.password_hash = BCrypt.Net.BCrypt.HashPassword(new_user.user_password);
+                    // user_password có thể null khi admin tạo user không đặt mật khẩu;
+                    // BCrypt.HashPassword(null) ném ArgumentNullException -> 500.
+                    newUser.password_hash = string.IsNullOrEmpty(new_user.user_password)
+                        ? null
+                        : BCrypt.Net.BCrypt.HashPassword(new_user.user_password);
                     newUser.phone_number = new_user.user_phone;
                     newUser.full_name = new_user.full_name;
                     newUser.role_id = new_user.role_id;
+                    newUser.created_at = AppTime.NowVnUnspecified();
                     _db.users.Add(newUser);
                     await _db.SaveChangesAsync();
                     return newUser;
@@ -122,6 +210,10 @@ namespace AMMS.Infrastructure.Repositories
 
         public async Task<bool> ResetPassword(string newPassword, string email)
         {
+            // BCrypt.HashPassword(null) ném ArgumentNullException -> 500.
+            if (string.IsNullOrEmpty(newPassword))
+                return false;
+
             var user = await GetUserByEmail(email);
             if (user != null)
             {
@@ -135,7 +227,14 @@ namespace AMMS.Infrastructure.Repositories
 
         public async Task<user?> GetUserByEmail(string email)
         {
-            return _db.users.OrderBy(u => u.user_id).SingleOrDefault(u => u.email == email);
+            /*
+             * FirstOrDefault thay SingleOrDefault: email không unique nên có thể
+             * có nhiều dòng trùng. SingleOrDefault ném exception -> 500 ở
+             * forgot-password / reset-password.
+             */
+            return await _db.users
+                .OrderBy(u => u.user_id)
+                .FirstOrDefaultAsync(u => u.email == email);
         }
 
         public async Task<List<UserListItemDto>> GetAllUser()

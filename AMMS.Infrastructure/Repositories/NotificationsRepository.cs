@@ -1,5 +1,6 @@
 ﻿using AMMS.Infrastructure.DBContext;
 using AMMS.Infrastructure.Entities;
+using AMMS.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
 
 namespace AMMS.Infrastructure.Repositories
@@ -43,11 +44,13 @@ namespace AMMS.Infrastructure.Repositories
             res.OrderRequestId = order_request_id;
             res.Content = content;
             res.UserId = user_id;
-            res.Time = DateTime.UtcNow;
+            // Dùng giờ VN để khớp với các cột thời gian khác trong hệ thống;
+            // UtcNow khiến notification hiển thị lệch 7 giờ.
+            res.Time = AppTime.NowVnUnspecified();
             res.IsCheck = false;
             res.Status = status;
             await _db.notifications.AddAsync(res);
-            _db.SaveChanges();
+            await _db.SaveChangesAsync();
             return "Success";
         }
 

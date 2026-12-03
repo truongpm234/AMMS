@@ -40,7 +40,8 @@ namespace AMMS.Application.Services
         };
 
             var key = new SymmetricSecurityKey(
-                Encoding.UTF8.GetBytes(_config["Jwt:Key"])
+                Encoding.UTF8.GetBytes(_config["Jwt:Key"]
+                    ?? throw new InvalidOperationException("Jwt:Key chưa được cấu hình."))
             );
 
             var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
@@ -49,24 +50,45 @@ namespace AMMS.Application.Services
                 issuer: _config["Jwt:Issuer"],
                 audience: _config["Jwt:Audience"],
                 claims: claims,
-                expires: DateTime.UtcNow.AddMinutes(
-                    int.Parse(_config["Jwt:ExpireMinutes"])
-                ),
+                expires: DateTime.UtcNow.AddMinutes(ResolveExpireMinutes()),
                 signingCredentials: creds
             );
 
             return new JwtSecurityTokenHandler().WriteToken(token);
         }
 
+        /// <summary>
+        /// Đọc Jwt:ExpireMinutes an toàn: thiếu key hoặc giá trị không phải số
+        /// thì dùng mặc định thay vì ném exception làm hỏng luồng login.
+        /// </summary>
+        private int ResolveExpireMinutes()
+        {
+            var raw = _config["Jwt:ExpireMinutes"];
+
+            return int.TryParse(raw, out var minutes) && minutes > 0
+                ? minutes
+                : 60;
+        }
+
         public async Task<string> GenerateTokenForGoogle(string email, string name, string googleId)
         {
+            /*
+             * Google payload có thể thiếu email/name/subject (tuỳ scope hoặc
+             * tài khoản). new Claim(type, null) ném ArgumentNullException -> 500.
+             */
+            if (string.IsNullOrWhiteSpace(email))
+                throw new InvalidOperationException("Google token không chứa email.");
+
+            name ??= email;
+            googleId ??= string.Empty;
+
             var user = await _userService.GetUserForGoogleAuth(email, name);
             if (user == null)
                 throw new InvalidOperationException("Google user not found or cannot be created.");
 
             // Đảm bảo roleid luôn có giá trị hợp lệ (xem ghi chú ở GenerateToken)
-            var googleRoleIdValue = user.role_id > 0
-                ? user.role_id.ToString()
+            var googleRoleIdValue = user.role_id.HasValue && user.role_id.Value > 0
+                ? user.role_id.Value.ToString()
                 : "0";
 
             if (googleRoleIdValue == "0")
@@ -86,14 +108,17 @@ namespace AMMS.Application.Services
             };
 
             var key = new SymmetricSecurityKey(
-                Encoding.UTF8.GetBytes(_config["Jwt:Key"])
+                Encoding.UTF8.GetBytes(_config["Jwt:Key"]
+                    ?? throw new InvalidOperationException("Jwt:Key chưa được cấu hình."))
             );
 
             var token = new JwtSecurityToken(
                 issuer: _config["Jwt:Issuer"],
                 audience: _config["Jwt:Audience"],
                 claims: claims,
-                expires: DateTime.Now.AddHours(2),
+                // Dùng UtcNow cho nhất quán với GenerateToken; DateTime.Now sẽ lệch
+                // theo timezone của server (Linux container chạy UTC).
+                expires: DateTime.UtcNow.AddHours(2),
                 signingCredentials: new SigningCredentials(
                     key, SecurityAlgorithms.HmacSha256
                 )

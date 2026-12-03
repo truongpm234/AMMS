@@ -192,7 +192,12 @@ builder.Services.AddAuthentication(options =>
         ValidIssuer = builder.Configuration["Jwt:Issuer"],
         ValidAudience = builder.Configuration["Jwt:Audience"],
         IssuerSigningKey = new SymmetricSecurityKey(
-            Encoding.UTF8.GetBytes(builder.Configuration["Jwt:Key"])
+            // Thiếu Jwt:Key sẽ khiến GetBytes(null) ném ArgumentNullException
+            // ngay lúc khởi động, log rất khó đọc. Báo lỗi rõ ràng thay vì crash mơ hồ.
+            Encoding.UTF8.GetBytes(
+                builder.Configuration["Jwt:Key"]
+                ?? throw new InvalidOperationException(
+                    "Thiếu cấu hình Jwt:Key (đặt biến môi trường Jwt__Key)."))
         ),
 
         ClockSkew = TimeSpan.Zero
@@ -363,6 +368,9 @@ builder.Services.AddScoped<IProductTemplateRepository, ProductTemplateRepository
 builder.Services.AddScoped<IProductTemplateService, ProductTemplateService>();
 builder.Services.AddScoped<IUserRepository, UserRepository>();
 builder.Services.AddScoped<IUserService, UserService>();
+// Dashboard quản trị: tổng hợp KPI / xu hướng / cảnh báo vận hành
+builder.Services.AddScoped<IDashboardRepository, DashboardRepository>();
+builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<JWTService>();
 builder.Services.AddScoped<GoogleAuthService>();
 // OTP được gửi qua email (Resend)

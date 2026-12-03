@@ -54,7 +54,9 @@ namespace AMMS.Application.Services
 
             var days = nearestDate == null
                 ? 0
-                : Math.Max(1, (nearestDate.Value.Date - DateTime.UtcNow.Date).Days);
+                // nearestDate là giờ VN; trừ UtcNow.Date sẽ lệch 7 giờ và có thể
+                // ra số ngày sai vào buổi sáng sớm.
+                : Math.Max(1, (nearestDate.Value.Date - AppTime.NowVnUnspecified().Date).Days);
 
             return new NearestDeliveryResponse
             {

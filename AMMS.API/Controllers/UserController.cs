@@ -4,6 +4,7 @@ using AMMS.Infrastructure.Entities;
 using AMMS.Infrastructure.Interfaces;
 using AMMS.Shared.DTOs.Google;
 using AMMS.Shared.DTOs.User;
+using AMMS.Shared.Helpers;
 using ExcelDataReader;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -31,6 +32,18 @@ namespace AMMS.API.Controllers
             _googleAuthService = googleAuthService;
             _emailService = emailService;
             _productionExecutionRepo = productionExecutionRepo;
+        }
+
+        /// <summary>
+        /// Đọc user_id từ claim một cách an toàn. Claim có thể thiếu hoặc không
+        /// phải số (token cũ / bị sửa) — int.Parse sẽ ném FormatException -> 500.
+        /// Trả null để caller trả 401 thay vì lỗi hệ thống.
+        /// </summary>
+        private int? TryGetUserId(string claimType)
+        {
+            var raw = User.FindFirst(claimType)?.Value;
+
+            return int.TryParse(raw, out var id) && id > 0 ? id : null;
         }
 
         [AllowAnonymous]
@@ -267,6 +280,11 @@ namespace AMMS.API.Controllers
                         roleId = roleMap[roleRaw];
                     }
 
+                    // Cột password trong Excel có thể trống -> HashPassword(null) ném
+                    // ArgumentNullException và làm hỏng cả lần import.
+                    if (string.IsNullOrWhiteSpace(password))
+                        throw new Exception("Mật khẩu không được để trống");
+
                     var passwordHash = BCrypt.Net.BCrypt.HashPassword(password);
 
                     var existing = await _productionExecutionRepo.GetUserByUsernameAsync(username);
@@ -293,7 +311,7 @@ namespace AMMS.API.Controllers
                             email = email,
                             phone_number = phone,
                             is_active = isActive,
-                            created_at = DateTime.Now
+                            created_at = AppTime.NowVnUnspecified()
                         });
                     }
                 }
@@ -335,9 +353,12 @@ namespace AMMS.API.Controllers
             if (string.IsNullOrEmpty(userIdClaim))
                 return Unauthorized();
 
-            var userId = int.Parse(userIdClaim);
+            var userId = TryGetUserId("user_id");
 
-            var updatedUser = await _userService.UpdateProfileAsync(userId, dto, ct);
+            if (userId == null)
+                return Unauthorized();
+
+            var updatedUser = await _userService.UpdateProfileAsync(userId.Value, dto, ct);
 
             if (updatedUser == null)
                 return NotFound(new
@@ -369,9 +390,12 @@ namespace AMMS.API.Controllers
             if (string.IsNullOrWhiteSpace(userIdClaim))
                 return Unauthorized();
 
-            int userId = int.Parse(userIdClaim);
+            var userId = TryGetUserId(ClaimTypes.NameIdentifier);
 
-            var result = await _userService.AddAddressAsync(userId, dto.address);
+            if (userId == null)
+                return Unauthorized();
+
+            var result = await _userService.AddAddressAsync(userId.Value, dto.address);
 
             if (!result)
                 return NotFound(new { message = "User không tồn tại" });
@@ -396,8 +420,18 @@ namespace AMMS.API.Controllers
                 });
             }
 
+            var userId = TryGetUserId("user_id");
+
+            if (userId == null)
+            {
+                return Unauthorized(new
+                {
+                    message = "User not found"
+                });
+            }
+
             var success = await _userService.DeleteAddressAsync(
-                int.Parse(userIdClaim),
+                userId.Value,
                 dto.index
             );
 

@@ -69,7 +69,9 @@ namespace AMMS.Infrastructure.Repositories
             if (pageSize <= 0) pageSize = 10;
             var skip = (page - 1) * pageSize;
 
-            var today = DateTime.Now.Date;
+            // Dùng ngày VN: DateTime.Now.Date trên container Linux là UTC,
+            // lệch 7 giờ so với dữ liệu trong DB -> cửa sổ 30 ngày bị lệch.
+            var today = AppTime.NowVnUnspecified().Date;
             var historyStartDate = today.AddDays(-30);
             var historyEndDate = today;
 

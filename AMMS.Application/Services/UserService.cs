@@ -103,6 +103,10 @@ namespace AMMS.Application.Services
                 throw new Exception("Tài khoản không tồn tại");
 
             // ===== 6. Update password =====
+            // BCrypt.HashPassword(null) ném ArgumentNullException -> 500.
+            if (string.IsNullOrEmpty(request.new_password))
+                throw new Exception("Mật khẩu mới không được để trống");
+
             user.password_hash = BCrypt.Net.BCrypt.HashPassword(request.new_password);
             _cache.Remove(cacheKey); // one-time token
 
