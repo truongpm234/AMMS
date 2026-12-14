@@ -29,6 +29,20 @@ namespace AMMS.Infrastructure.FileStorage
                     throw new InvalidOperationException(
                         "Cloudinary chưa được cấu hình. Vui lòng set Cloudinary:CloudName, Cloudinary:ApiKey, Cloudinary:ApiSecret.");
 
+                /*
+                 * Cloudinary cloud_name chỉ gồm chữ thường, số, '-' và '_' (ví dụ: df29qjtqo).
+                 * Giá trị placeholder như "AMMS" (chữ hoa) sẽ bị Cloudinary trả về
+                 * "Invalid cloud_name AMMS" — lỗi rất khó hiểu khi nhìn log.
+                 * Kiểm tra sớm để báo rõ nguyên nhân: env var Cloudinary__CloudName
+                 * chưa được set trên server (đang dùng giá trị mặc định trong appsettings.json).
+                 */
+                if (!IsValidCloudName(_options.CloudName))
+                    throw new InvalidOperationException(
+                        $"Cloudinary:CloudName = '{_options.CloudName}' không hợp lệ. " +
+                        "Cloudinary cloud_name chỉ gồm chữ thường, số, '-' và '_' (ví dụ: df29qjtqo). " +
+                        "Giá trị này thường là placeholder trong appsettings.json — hãy set biến môi trường " +
+                        "Cloudinary__CloudName (cùng Cloudinary__ApiKey, Cloudinary__ApiSecret) trên server.");
+
                 var account = new Account(
                     _options.CloudName,
                     _options.ApiKey,
@@ -36,6 +50,22 @@ namespace AMMS.Infrastructure.FileStorage
 
                 return new Cloudinary(account);
             });
+        }
+
+        private static bool IsValidCloudName(string? cloudName)
+        {
+            if (string.IsNullOrWhiteSpace(cloudName))
+                return false;
+
+            foreach (var ch in cloudName)
+            {
+                var ok = (ch >= 'a' && ch <= 'z')
+                         || (ch >= '0' && ch <= '9')
+                         || ch == '-' || ch == '_';
+                if (!ok) return false;
+            }
+
+            return true;
         }
 
         private Cloudinary Client => _cloudinary.Value;
