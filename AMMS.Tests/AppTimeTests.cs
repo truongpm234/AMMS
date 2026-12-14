@@ -43,6 +43,30 @@ namespace AMMS.Tests
         }
 
         [Fact]
+        public void NowVnAsUtc_ReturnsUtcKind()
+        {
+            // Cột notifications.time là timestamptz: Npgsql 8 chỉ chấp nhận Kind=Utc.
+            var value = AppTime.NowVnAsUtc();
+
+            Assert.Equal(DateTimeKind.Utc, value.Kind);
+        }
+
+        [Fact]
+        public void NowVnAsUtc_KeepsVnWallClock()
+        {
+            // Giá trị phải giữ giờ VN (UTC+7) để hiển thị không lệch 7 giờ,
+            // chỉ khác NowVnUnspecified ở Kind.
+            var expected = DateTime.UtcNow.AddHours(7);
+            var actual = AppTime.NowVnAsUtc();
+
+            var drift = (actual - expected).Duration();
+
+            Assert.True(
+                drift < TimeSpan.FromMinutes(2),
+                $"AppTime.NowVnAsUtc lệch {drift.TotalMinutes:F1} phút so với UTC+7.");
+        }
+
+        [Fact]
         public void NormalizeToVnDateOnlyUnspecified_KeepsDateAndDropsTime()
         {
             var input = new DateTime(2026, 12, 2, 15, 45, 30, DateTimeKind.Unspecified);

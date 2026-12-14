@@ -47,6 +47,22 @@ namespace AMMS.Shared.Helpers
         public static DateTime NowVnUnspecified()
             => DateTime.SpecifyKind(NowVn(), DateTimeKind.Unspecified);
 
+        /// <summary>
+        /// Giờ VN (wall-clock) nhưng gắn Kind=Utc.
+        ///
+        /// Dùng cho các cột PostgreSQL kiểu "timestamp with time zone" (timestamptz):
+        /// Npgsql 8 chỉ chấp nhận DateTime Kind=Utc cho timestamptz, nếu truyền
+        /// Kind=Unspecified sẽ ném ArgumentException
+        /// ("Cannot write DateTime with Kind=Unspecified to PostgreSQL type
+        /// 'timestamp with time zone', only UTC is supported").
+        ///
+        /// Giá trị trả về giữ nguyên giờ VN để khi đọc lại và hiển thị không bị
+        /// lệch 7 giờ, đồng thời vẫn hợp lệ với cả cột timestamptz lẫn
+        /// timestamp without time zone.
+        /// </summary>
+        public static DateTime NowVnAsUtc()
+            => DateTime.SpecifyKind(NowVn(), DateTimeKind.Utc);
+
         public static DateTime? NormalizeToVnDateOnlyUnspecified(DateTime? input)
         {
             if (!input.HasValue) return null;

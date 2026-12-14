@@ -44,9 +44,14 @@ namespace AMMS.Infrastructure.Repositories
             res.OrderRequestId = order_request_id;
             res.Content = content;
             res.UserId = user_id;
-            // Dùng giờ VN để khớp với các cột thời gian khác trong hệ thống;
-            // UtcNow khiến notification hiển thị lệch 7 giờ.
-            res.Time = AppTime.NowVnUnspecified();
+            // Cột AMMS_DB.notifications.time là "timestamp with time zone" (timestamptz).
+            // Npgsql 8 chỉ chấp nhận DateTime Kind=Utc cho timestamptz; truyền
+            // Kind=Unspecified (AppTime.NowVnUnspecified) sẽ ném ArgumentException
+            // "Cannot write DateTime with Kind=Unspecified to PostgreSQL type
+            // 'timestamp with time zone', only UTC is supported".
+            // NowVnAsUtc() giữ giờ VN (không lệch 7 giờ khi hiển thị) nhưng gắn Kind=Utc
+            // để ghi được vào cột timestamptz.
+            res.Time = AppTime.NowVnAsUtc();
             res.IsCheck = false;
             res.Status = status;
             await _db.notifications.AddAsync(res);
