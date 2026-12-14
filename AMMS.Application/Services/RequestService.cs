@@ -1763,27 +1763,31 @@ namespace AMMS.Application.Services
         {
             var (userId, phoneNumber) = await GetCurrentCustomerPhoneAsync(ct);
 
-            var requestsTask = _requestRepo.GetRequestsByPhonePagedAsync(
+            /*
+             * Chạy TUẦN TỰ, không dùng Task.WhenAll.
+             * Cả hai method dùng chung AppDbContext scoped; chạy song song sẽ ném
+             * "A second operation was started on this context instance before a
+             * previous operation completed" (lỗi từng gặp ở /login-with-google).
+             */
+            var requests = await _requestRepo.GetRequestsByPhonePagedAsync(
                 phone: phoneNumber,
                 page: requestPage,
                 pageSize: requestPageSize,
                 consultantUserId: null,
                 ct: ct);
 
-            var ordersTask = _requestRepo.GetOrdersByPhonePagedAsync(
+            var orders = await _requestRepo.GetOrdersByPhonePagedAsync(
                 phone: phoneNumber,
                 page: orderPage,
                 pageSize: orderPageSize,
                 ct: ct);
 
-            await Task.WhenAll(requestsTask, ordersTask);
-
             return new CustomerRequestOrderListDto
             {
                 user_id = userId,
                 phone_number = phoneNumber,
-                requests = await requestsTask,
-                orders = await ordersTask
+                requests = requests,
+                orders = orders
             };
         }
 

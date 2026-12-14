@@ -1,4 +1,5 @@
 ﻿using AMMS.Application.Interfaces;
+using AMMS.Infrastructure.Entities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
@@ -70,7 +71,16 @@ namespace AMMS.Application.Services
                 : 60;
         }
 
-        public async Task<string> GenerateTokenForGoogle(string email, string name, string googleId)
+        /// <summary>
+        /// Tạo JWT cho user đăng nhập bằng Google và trả kèm entity user.
+        ///
+        /// Trả cả user để controller không phải gọi lại GetUserForGoogleAuth:
+        /// DbContext là scoped, gọi hai truy vấn song song/liên tiếp trên cùng
+        /// instance sẽ ném "A second operation was started on this context
+        /// instance before a previous operation completed".
+        /// </summary>
+        public async Task<(string Token, user User)> GenerateTokenForGoogleWithUser(
+            string email, string name, string googleId)
         {
             /*
              * Google payload có thể thiếu email/name/subject (tuỳ scope hoặc
@@ -123,7 +133,18 @@ namespace AMMS.Application.Services
                     key, SecurityAlgorithms.HmacSha256
                 )
             );
-            return new JwtSecurityTokenHandler().WriteToken(token);
+
+            return (new JwtSecurityTokenHandler().WriteToken(token), user);
+        }
+
+        /// <summary>
+        /// Giữ lại chữ ký cũ cho nơi khác đang dùng (nếu có).
+        /// </summary>
+        public async Task<string> GenerateTokenForGoogle(string email, string name, string googleId)
+        {
+            var (token, _) = await GenerateTokenForGoogleWithUser(email, name, googleId);
+
+            return token;
         }
     }
 }
