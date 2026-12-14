@@ -25,6 +25,7 @@ using QuestPDF.Infrastructure;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -150,25 +151,83 @@ var feOrigins = builder.Configuration
     .GetSection("Cors:AllowedOrigins")
     .Get<string[]>();
 
-if (feOrigins == null || feOrigins.Length == 0)
+/*
+ * appsettings.json KHÔNG được commit (chứa secret), nên trên môi trường deploy
+ * danh sách origin có thể rỗng. Nếu chỉ dựa vào config, FE production sẽ nhận
+ * "Failed to fetch" mà không rõ nguyên nhân. Vì vậy luôn gộp thêm danh sách
+ * mặc định dưới đây — đây là các domain công khai, không phải bí mật.
+ */
+var defaultOrigins = new[]
 {
-    // Fallback an toàn cho môi trường dev khi chưa cấu hình
-    feOrigins = new[]
-    {
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:5173"
-    };
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+    "https://sep490-fe.vercel.app",
+    "https://daiphuchai.vercel.app",
+    "https://daiphuchaiamms.vercel.app"
+};
 
-    Console.WriteLine("[CORS] Cors:AllowedOrigins chưa cấu hình, dùng fallback dev: " + string.Join(", ", feOrigins));
-}
+feOrigins = (feOrigins ?? Array.Empty<string>())
+    .Concat(defaultOrigins)
+    .Where(o => !string.IsNullOrWhiteSpace(o))
+    .Select(o => o.Trim().TrimEnd('/'))
+    .Distinct(StringComparer.OrdinalIgnoreCase)
+    .ToArray();
+
+Console.WriteLine("[CORS] Origin được phép: " + string.Join(", ", feOrigins));
+
+/*
+ * Vercel tạo URL preview mới cho mỗi lần deploy (vd: daiphuchaiamms-git-main-abc.vercel.app),
+ * nên liệt kê cứng từng origin sẽ luôn thiếu và FE nhận "Failed to fetch".
+ * Cors:AllowedOriginPatterns cho phép khai báo wildcard; ở đây chuyển pattern sang
+ * Regex để SetIsOriginAllowed kiểm tra.
+ */
+var feOriginPatterns = builder.Configuration
+    .GetSection("Cors:AllowedOriginPatterns")
+    .Get<string[]>() ?? Array.Empty<string>();
+
+// Pattern mặc định: mọi preview deployment của 2 project Vercel đang dùng.
+var defaultOriginPatterns = new[]
+{
+    "https://daiphuchaiamms-*.vercel.app",
+    "https://daiphuchai-*.vercel.app",
+    "https://sep490-fe-*.vercel.app"
+};
+
+feOriginPatterns = feOriginPatterns
+    .Concat(defaultOriginPatterns)
+    .Where(p => !string.IsNullOrWhiteSpace(p))
+    .Select(p => p.Trim())
+    .Distinct(StringComparer.OrdinalIgnoreCase)
+    .ToArray();
+
+var feOriginRegexes = feOriginPatterns
+    .Select(p => new Regex(
+        "^" + Regex.Escape(p).Replace("\\*", "[^.]*") + "$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+    .ToArray();
+
+Console.WriteLine("[CORS] Pattern được phép: " + string.Join(", ", feOriginPatterns));
 
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowAll", policy =>
     {
-        policy.WithOrigins(feOrigins)
+        policy.SetIsOriginAllowed(origin =>
+              {
+                  if (string.IsNullOrWhiteSpace(origin))
+                      return false;
+
+                  var normalized = origin.Trim().TrimEnd('/');
+
+                  // Origin khai báo tường minh
+                  if (feOrigins.Any(o => string.Equals(o, normalized, StringComparison.OrdinalIgnoreCase)))
+                      return true;
+
+                  // Origin khớp pattern wildcard (Vercel preview)
+                  return feOriginRegexes.Any(r => r.IsMatch(normalized));
+              })
               .AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials();

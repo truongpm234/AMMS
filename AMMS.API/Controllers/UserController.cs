@@ -71,21 +71,28 @@ namespace AMMS.API.Controllers
             {
                 var payload = await _googleAuthService.VerifyToken(req.id_token);
 
-                Console.WriteLine("VERIFY OK");
-
                 var token = _jwt.GenerateTokenForGoogle(
                     payload.Email,
                     payload.Name,
                     payload.Subject
                 );
 
-                Console.WriteLine("JWT OK");
+                /*
+                 * Trả kèm user_id / role_id / full_name lấy từ DB.
+                 * Trước đây response chỉ có email/name/avatar của Google payload,
+                 * nên FE không có user_id để gọi /get-user-by-id và thường hiển thị
+                 * placeholder (email@example.com) thay vì email thật.
+                 */
+                var user = await _userService.GetUserForGoogleAuth(payload.Email, payload.Name);
 
                 return Ok(new
                 {
                     access_token = token,
+                    user_id = user?.user_id,
+                    role_id = user?.role_id,
                     email = payload.Email,
                     name = payload.Name,
+                    full_name = user?.full_name ?? payload.Name,
                     avatar = payload.Picture
                 });
             }
